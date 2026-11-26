@@ -61,6 +61,7 @@ internal sealed class BoundedLocalCache<K, V>
     private readonly Ticker _statsTicker;
     private readonly IWeigher<K, V> _weigher;
     private readonly ICacheLoader<K, V>? _loader;
+    private readonly Func<K, V?>? _load; // the loader's Load, bound once so a read allocates no delegate
     private readonly bool _hasLoadAll;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -181,6 +182,7 @@ internal sealed class BoundedLocalCache<K, V>
         _statsTicker = config.StatsTicker;
         _weigher = config.Weigher;
         _loader = loader;
+        _load = (loader == null) ? null : loader.Load;
         _hasLoadAll = loader != null && LocalLoadingCache.HasLoadAll(loader);
 
         _evicts = config.Evicts;
@@ -2975,7 +2977,7 @@ internal sealed class BoundedLocalCache<K, V>
     V? ILoadingCache<K, V>.Get(K key)
     {
         RequireLoader();
-        return ComputeIfAbsent(key, k => _loader!.Load(k), recordStats: true);
+        return ComputeIfAbsent(key, _load!, recordStats: true);
     }
 
     IReadOnlyDictionary<K, V> ILoadingCache<K, V>.GetAll(IEnumerable<K> keys)

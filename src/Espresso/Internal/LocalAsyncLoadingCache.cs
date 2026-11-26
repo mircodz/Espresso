@@ -14,10 +14,16 @@ internal sealed class LocalAsyncLoadingCache<K, V> : LocalAsyncCache<K, V>, IAsy
 {
     private readonly IAsyncCacheLoader<K, V> _loader;
 
+    // Bound once, so that a read does not allocate a delegate over the loader.
+    private readonly Func<K, CancellationToken, Task<V?>> _load;
+    private readonly Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> _loadAll;
+
     internal LocalAsyncLoadingCache(BoundedLocalCache<K, Task<V>> cache, IAsyncCacheLoader<K, V> loader)
         : base(cache)
     {
         _loader = loader;
+        _load = loader.AsyncLoad;
+        _loadAll = loader.AsyncLoadAll;
 
         // Install the async-reload delegate so the engine's refresh-on-read path can reload async
         // caches. Given the current (ready) stored future, it starts an AsyncReload and maps its outcome
@@ -52,8 +58,8 @@ internal sealed class LocalAsyncLoadingCache<K, V> : LocalAsyncCache<K, V>, IAsy
     }
 
     public Task<V?> Get(K key)
-        => GetInternal(key, (k, ct) => _loader.AsyncLoad(k, ct), recordStats: true);
+        => GetInternal(key, _load, recordStats: true);
 
     public Task<IReadOnlyDictionary<K, V>> GetAll(IEnumerable<K> keys)
-        => GetAllInternal(keys, (missing, ct) => _loader.AsyncLoadAll(missing, ct));
+        => GetAllInternal(keys, _loadAll);
 }

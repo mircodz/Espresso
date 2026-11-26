@@ -33,8 +33,23 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     public Task<V?> Get(K key, Func<K, V?> mappingFunction)
     {
         ArgumentNullException.ThrowIfNull(mappingFunction);
-        return Get(key, (k, _) => RunOnExecutor(() => mappingFunction(k)));
+        // Probe before building the executor-bound wrapper, so a hit allocates nothing.
+        Task<V>? present = Cache.GetIfPresent(key, recordStats: false);
+        if (present != null)
+        {
+            Cache.StatsCounter.RecordHits(1);
+            return present!;
+        }
+        return LoadOnExecutor(key, mappingFunction)!;
     }
+
+    /// <summary>
+    /// The miss path of <see cref="Get(K, Func{K, V})"/>, kept apart so that the wrapper's closure is
+    /// not allocated on a hit.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Task<V> LoadOnExecutor(K key, Func<K, V?> mappingFunction)
+        => Load(key, (k, _) => RunOnExecutor(() => mappingFunction(k)), recordStats: true);
 
     public Task<V?> Get(K key, Func<K, CancellationToken, Task<V?>> mappingFunction)
     {
@@ -331,7 +346,7 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
 
         // Snapshot each key's current future. Any key without a future gets a proxy future inserted
         // atomically so concurrent readers coalesce onto it.
-        var proxies = new Dictionary<K, TaskCompletionSource<V>>();
+        Dictionary<K, TaskCompletionSource<V>>? proxies = null; // allocated by the first miss
         try
         {
             foreach (K key in uniqueKeys)
@@ -344,7 +359,7 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
                     if (prior == null)
                     {
                         future = proxy.Task;
-                        proxies[key] = proxy;
+                        (proxies ??= new Dictionary<K, TaskCompletionSource<V>>())[key] = proxy;
                     }
                     else
                     {
@@ -358,14 +373,18 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
         {
             // Roll back only this call's own proxies and fault them, so neither a later load nor a
             // reader that coalesced onto one of them waits forever.
-            FailProxies(proxies, e);
+            if (proxies != null)
+            {
+                FailProxies(proxies, e);
+            }
             throw;
         }
 
-        Cache.StatsCounter.RecordMisses(proxies.Count);
-        Cache.StatsCounter.RecordHits(futures.Count - proxies.Count);
+        int misses = proxies?.Count ?? 0;
+        Cache.StatsCounter.RecordMisses(misses);
+        Cache.StatsCounter.RecordHits(futures.Count - misses);
 
-        if (proxies.Count == 0)
+        if (proxies == null)
         {
             return ComposeResult(futures);
         }
@@ -482,10 +501,21 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     /// <summary>Waits for all requested futures and returns the successfully-completed non-null values.</summary>
     private protected static Task<IReadOnlyDictionary<K, V>> ComposeResult(Dictionary<K, Task<V>> futures)
     {
-        if (futures.Count == 0)
+        bool allCompleted = true;
+        foreach (Task<V> f in futures.Values)
         {
-            return Task.FromResult<IReadOnlyDictionary<K, V>>(new Dictionary<K, V>());
+            if (!f.IsCompleted)
+            {
+                allCompleted = false;
+                break;
+            }
         }
+        if (allCompleted)
+        {
+            // Nothing to wait for (e.g. every key was a hit): compose now, without a continuation.
+            return Task.FromResult(CollectValues(futures));
+        }
+
         var array = new Task[futures.Count];
         int i = 0;
         foreach (Task<V> f in futures.Values)
@@ -493,18 +523,26 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             array[i++] = f;
         }
         // WhenAll faults if any future faults; swallow via ContinueWith so partial results compose.
-        return Task.WhenAll(array).ContinueWith(_ =>
+        return Task.WhenAll(array).ContinueWith(static (_, state) => CollectValues((Dictionary<K, Task<V>>)state!),
+            futures, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>Returns the successfully-completed non-null values of the (completed) futures.</summary>
+    private static IReadOnlyDictionary<K, V> CollectValues(Dictionary<K, Task<V>> futures)
+    {
+        var result = new Dictionary<K, V>(futures.Count);
+        foreach (KeyValuePair<K, Task<V>> entry in futures)
         {
-            var result = new Dictionary<K, V>(futures.Count);
-            foreach (KeyValuePair<K, Task<V>> entry in futures)
+            if (entry.Value.IsCompletedSuccessfully && entry.Value.Result != null)
             {
-                if (entry.Value.IsCompletedSuccessfully && entry.Value.Result != null)
-                {
-                    result[entry.Key] = entry.Value.Result;
-                }
+                result[entry.Key] = entry.Value.Result;
             }
-            return (IReadOnlyDictionary<K, V>)result;
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            else if (entry.Value.IsFaulted)
+            {
+                _ = entry.Value.Exception; // a failed key is omitted; observe it, as Task.WhenAll does
+            }
+        }
+        return result;
     }
 
     public void Invalidate(K key) => Cache.Remove(key);
