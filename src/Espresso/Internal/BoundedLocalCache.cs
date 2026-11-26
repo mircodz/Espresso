@@ -2380,7 +2380,9 @@ internal sealed class BoundedLocalCache<K, V>
     /// Like <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool)"/>; when this call installs the mapping
     /// function's value, <paramref name="onInserted"/> runs once the entry is published, outside the map's
     /// lock but before the insertion's policy work is submitted, so work that it starts (an async load) is
-    /// never queued behind that maintenance. The callback must not throw.
+    /// never queued behind that maintenance. The callback must not throw. If the inserted async future
+    /// has completed with a value by the time the callback returns, the insertion finalizes the entry's
+    /// weight and expiration itself and reports it through <see cref="IInsertionCallback.OnFinalized"/>.
     /// </summary>
     internal V? ComputeIfAbsent(K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad, IInsertionCallback? onInserted)
     {
@@ -2512,10 +2514,14 @@ internal sealed class BoundedLocalCache<K, V>
             }
         });
 
-        if ((node != null) && (newValue != null))
+        if ((node != null) && (newValue != null) && (onInserted != null))
         {
             // This call installed the value: start the dependent work before the policy work below.
-            onInserted?.OnInserted();
+            onInserted.OnInserted();
+            if (_isAsync && !IsComputingAsync(newValue) && TryFinalizeInsertion(node, key, newValue, ref newWeight))
+            {
+                onInserted.OnFinalized();
+            }
         }
         if (cause != null)
         {
@@ -2554,6 +2560,57 @@ internal sealed class BoundedLocalCache<K, V>
             AfterWrite(new UpdateTask(this, node, newWeight - oldWeight, Access.Reload));
         }
         return newValue;
+    }
+
+    /// <summary>
+    /// Finalizes an inserted async future that completed with a value before its insertion submitted
+    /// the policy work (a load that completed synchronously once it was started), exactly as
+    /// <see cref="FinalizeAsyncCompletion"/> would once the completion ran: re-weighs the entry, starts
+    /// its expiry timers, and adds the weight difference to <paramref name="weight"/>, the weight the
+    /// insertion's task then credits. So the insertion is accounted for once, at its final weight,
+    /// instead of at the in-flight weight followed by a quiet same-instance update. Returns false,
+    /// leaving everything to the completion, if the entry was changed or removed meanwhile, has expired,
+    /// or a user callback (ticker, weigher, expiry) throws; nothing is mutated before those run.
+    /// </summary>
+    private bool TryFinalizeInsertion(Node<K, V> node, K key, V value, ref int weight)
+    {
+        try
+        {
+            int finalWeight = WeighEntry(key, value);
+            lock (node)
+            {
+                if (!ReferenceEquals(node.Value, value) || !node.IsAlive)
+                {
+                    return false;
+                }
+                long now = _ticker.Read();
+                if (HasExpired(node, now))
+                {
+                    return false;
+                }
+                long oldVarTime = node.VariableTime;
+                long varTime = IsExpirationDeferred(oldVarTime, now)
+                    ? ExpireAfterUpdate(node, key, value, now) // still the sentinel: charged as a create
+                    : oldVarTime;
+
+                int weightDifference = finalWeight - node.Weight;
+                node.Weight = finalWeight;
+                bool writeExceeds = ExceedsWriteTimeTolerance(node, now);
+                bool varExceeds = _expiresVariable && Math.Abs(varTime - oldVarTime) > ExpireTolerance;
+                if ((writeExceeds || varExceeds) && (_expiresAfterWrite || _refreshAfterWrite))
+                {
+                    node.WriteTime = now;
+                }
+                if (_expiresAfterAccess) node.AccessTime = now;
+                SetVariableTime(node, varTime);
+                weight += weightDifference;
+            }
+            return true;
+        }
+        catch
+        {
+            return false; // the completion finalizes it, or removes it if the callback throws again
+        }
     }
 
     /// <summary>
@@ -3243,6 +3300,13 @@ internal interface IInsertionCallback
 {
     /// <summary>Runs outside the map's lock, before the insertion's policy work; must not throw.</summary>
     void OnInserted();
+
+    /// <summary>
+    /// Runs after <see cref="OnInserted"/> if the inserted async future completed with a value by then
+    /// and the insertion finalized its weight and expiration itself, so its completion must not finalize
+    /// the entry again; must not throw.
+    /// </summary>
+    void OnFinalized();
 }
 
 /// <summary>What an access records beyond the reorder.</summary>

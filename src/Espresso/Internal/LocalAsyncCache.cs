@@ -134,15 +134,17 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             return;
         }
 
-        // Link first, so that a source that has already completed completes the placeholder now and its
-        // finalization below runs before the caller returns.
-        Link(load.Source!, load);
-        HandleCompletion(key, pending, startTime, deferred: true, computed: true);
+        // The placeholder was linked to its source when the load started, so a source that had already
+        // completed has completed it. If the insertion finalized the entry from that outcome, only the
+        // load is left to record; otherwise the completion finalizes it (inline if already complete).
+        HandleCompletion(key, pending, startTime, deferred: !load.Finalized, computed: true);
     }
 
     /// <summary>
     /// The in-flight placeholder of a load. Once the cache publishes it, it starts the mapping function
-    /// and keeps the returned task (or the failure to start) for the caller to link.
+    /// and links itself to the returned task (or keeps the failure to start), so a load that completes
+    /// synchronously completes the placeholder before the insertion submits its policy work, and the
+    /// insertion accounts for the entry at its final weight and expiration.
     /// </summary>
     private sealed class PendingLoad : TaskCompletionSource<V>, IInsertionCallback
     {
@@ -166,6 +168,9 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
 
         public bool Started => (Source != null) || (StartFailure != null);
 
+        /// <summary>Whether the insertion finalized the entry from a load that had already completed.</summary>
+        public bool Finalized { get; private set; }
+
         public void OnInserted()
         {
             try
@@ -176,8 +181,12 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             catch (Exception e)
             {
                 StartFailure = ExceptionDispatchInfo.Capture(e);
+                return;
             }
+            Link(Source, this);
         }
+
+        public void OnFinalized() => Finalized = true;
     }
 
     /// <summary>Stores a future, replacing any prior mapping, and attaches the completion handler.</summary>
