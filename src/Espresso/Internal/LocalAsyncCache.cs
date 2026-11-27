@@ -44,12 +44,12 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     }
 
     /// <summary>
-    /// The miss path of <see cref="Get(K, Func{K, V})"/>, kept apart so that the wrapper's closure is
-    /// not allocated on a hit.
+    /// The miss path of <see cref="Get(K, Func{K, V})"/>, kept apart so that a hit allocates nothing.
+    /// The load runs the function on the cache's executor.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Task<V> LoadOnExecutor(K key, Func<K, V?> mappingFunction)
-        => Load(key, (k, _) => RunOnExecutor(() => mappingFunction(k)), recordStats: true);
+        => Load(new PendingLoad(this, key, mappingFunction, asyncFunction: null), recordStats: true);
 
     public Task<V?> Get(K key, Func<K, CancellationToken, Task<V?>> mappingFunction)
     {
@@ -82,20 +82,22 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Task<V> Load(K key, Func<K, CancellationToken, Task<V?>> mappingFunction, bool recordStats)
+        => Load(new PendingLoad(this, key, function: null, mappingFunction), recordStats);
+
+    private Task<V> Load(PendingLoad load, bool recordStats)
     {
-        long startTime = Cache.StatsTicker.Read();
-        var load = new PendingLoad(key, mappingFunction);
+        load.StartTime = Cache.StatsTicker.Read();
         Task<V> future;
         try
         {
             // The mapping function starts as soon as the placeholder is published (outside the bin lock),
             // ahead of the insertion's policy work, so its own work is never queued behind maintenance.
-            future = Cache.ComputeIfAbsent(key, load.Install, recordStats, recordLoad: false, onInserted: load)!;
+            future = Cache.ComputeIfAbsent(load.Key, load, recordStats)!;
         }
         catch when (load.Started)
         {
             // The insertion failed after the load started: settle the placeholder, then propagate.
-            Settle(key, load, startTime, recordStats);
+            Settle(load, recordStats);
             throw;
         }
         if (!load.Started)
@@ -103,7 +105,7 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             return future; // another caller's load (or a concurrent write) won
         }
 
-        Settle(key, load, startTime, recordStats);
+        Settle(load, recordStats);
         load.StartFailure?.Throw();
         return load.Task;
     }
@@ -111,9 +113,10 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     /// <summary>
     /// Completes a published placeholder from its load. A load that failed to start drops the
     /// placeholder (unless it was already replaced) and fails it for any caller that coalesced onto it;
-    /// otherwise the load's outcome completes it and finalizes the entry.
+    /// otherwise the load's outcome completes it and finalizes the entry, here if it has already
+    /// completed.
     /// </summary>
-    private void Settle(K key, PendingLoad load, long startTime, bool recordStats)
+    private void Settle(PendingLoad load, bool recordStats)
     {
         Task<V> pending = load.Task;
         if (load.StartFailure != null)
@@ -122,9 +125,9 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             {
                 if (recordStats)
                 {
-                    Cache.StatsCounter.RecordLoadFailure(Cache.StatsTicker.Read() - startTime);
+                    Cache.StatsCounter.RecordLoadFailure(Cache.StatsTicker.Read() - load.StartTime);
                 }
-                Cache.Remove(key, pending);
+                Cache.Remove(load.Key, pending);
             }
             finally
             {
@@ -133,49 +136,66 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             }
             return;
         }
-
-        // The placeholder was linked to its source when the load started, so a source that had already
-        // completed has completed it. If the insertion finalized the entry from that outcome, only the
-        // load is left to record; otherwise the completion finalizes it (inline if already complete).
-        HandleCompletion(key, pending, startTime, deferred: !load.Finalized, computed: true);
+        if (load.Arrive())
+        {
+            load.Finish();
+        }
     }
 
     /// <summary>
-    /// The in-flight placeholder of a load. Once the cache publishes it, it starts the mapping function
-    /// and links itself to the returned task (or keeps the failure to start), so a load that completes
-    /// synchronously completes the placeholder before the insertion submits its policy work, and the
+    /// The in-flight placeholder of a load, fused with its start and completion. Once the cache
+    /// publishes it, it starts the mapping function (a synchronous one on the cache's executor) and
+    /// completes itself from the outcome, or keeps the failure to start. A load that completes
+    /// synchronously completes the placeholder before the insertion submits its policy work, so the
     /// insertion accounts for the entry at its final weight and expiration.
+    /// <para>
+    /// The entry is finalized once both the load has completed and the inserting caller has settled it
+    /// (so whether the insertion finalized it is known), by whichever arrives second. An async source's
+    /// completion hands the finalization to the thread pool rather than running it on the thread that
+    /// completed the source.
+    /// </para>
     /// </summary>
-    private sealed class PendingLoad : TaskCompletionSource<V>, IInsertionCallback
+    private sealed class PendingLoad : TaskCompletionSource<V>, IInsertionCallback<Task<V>>, IThreadPoolWorkItem
     {
-        private readonly K _key;
-        private readonly Func<K, CancellationToken, Task<V?>> _mappingFunction;
+        private readonly LocalAsyncCache<K, V> _owner;
+        private readonly Func<K, V?>? _function;
+        private readonly Func<K, CancellationToken, Task<V?>>? _asyncFunction;
+        private Task<V?>? _source;
+        private int _arrivals = 2;
+        private bool _finalized;
 
-        public PendingLoad(K key, Func<K, CancellationToken, Task<V?>> mappingFunction)
+        public PendingLoad(
+            LocalAsyncCache<K, V> owner, K key, Func<K, V?>? function, Func<K, CancellationToken, Task<V?>>? asyncFunction)
             : base(TaskCreationOptions.RunContinuationsAsynchronously)
         {
-            _key = key;
-            _mappingFunction = mappingFunction;
-            Install = _ => Task;
+            _owner = owner;
+            Key = key;
+            _function = function;
+            _asyncFunction = asyncFunction;
         }
 
-        /// <summary>The insertion's mapping function: installs this placeholder.</summary>
-        public Func<K, Task<V>?> Install { get; }
+        public K Key { get; }
 
-        public Task<V?>? Source { get; private set; }
+        public long StartTime { get; set; }
 
         public ExceptionDispatchInfo? StartFailure { get; private set; }
 
-        public bool Started => (Source != null) || (StartFailure != null);
+        /// <summary>Whether the cache published this placeholder and its load was started.</summary>
+        public bool Started { get; private set; }
 
-        /// <summary>Whether the insertion finalized the entry from a load that had already completed.</summary>
-        public bool Finalized { get; private set; }
+        public Task<V> Placeholder => Task;
 
         public void OnInserted()
         {
+            Started = true;
             try
             {
-                Source = _mappingFunction(_key, CancellationToken.None)
+                if (_function != null)
+                {
+                    StartOnExecutor();
+                    return;
+                }
+                _source = _asyncFunction!(Key, CancellationToken.None)
                     ?? throw new ArgumentNullException("mappingFunction", "The mapping function returned a null task");
             }
             catch (Exception e)
@@ -183,10 +203,116 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
                 StartFailure = ExceptionDispatchInfo.Capture(e);
                 return;
             }
-            Link(Source, this);
+            if (_source.IsCompleted)
+            {
+                OnSourceCompleted();
+            }
+            else
+            {
+                _source.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(OnSourceCompleted);
+            }
         }
 
-        public void OnFinalized() => Finalized = true;
+        public void OnFinalized() => _finalized = true;
+
+        /// <summary>Records an arrival; returns whether it was the second (which finishes the load).</summary>
+        public bool Arrive() => Interlocked.Decrement(ref _arrivals) == 0;
+
+        private void StartOnExecutor()
+        {
+            IExecutor executor = _owner.Cache.Executor;
+            if (ReferenceEquals(executor, DirectExecutor.Instance))
+            {
+                RunFunction();
+            }
+            else if (ReferenceEquals(executor, ThreadPoolExecutor.Instance))
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            }
+            else
+            {
+                executor.Execute(RunFunction);
+            }
+        }
+
+        /// <summary>Runs the synchronous function, completes the placeholder, then arrives.</summary>
+        private void RunFunction()
+        {
+            try
+            {
+                TrySetResult(_function!(Key)!);
+            }
+            catch (Exception e)
+            {
+                TrySetException(e);
+            }
+            if (Arrive())
+            {
+                Finish();
+            }
+        }
+
+        /// <summary>
+        /// Completes the placeholder with the source's outcome: a fault, a cancellation or a result
+        /// (including <c>null</c>, which the finalization then removes and records as a failure, as
+        /// Caffeine does).
+        /// </summary>
+        private void OnSourceCompleted()
+        {
+            Task<V?> source = _source!;
+            if (source.IsFaulted)
+            {
+                TrySetException(source.Exception!.InnerExceptions);
+            }
+            else if (source.IsCanceled)
+            {
+                TrySetCanceled();
+            }
+            else
+            {
+                TrySetResult(source.Result!);
+            }
+            if (Arrive())
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            }
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            if (_function != null)
+            {
+                RunFunction();
+            }
+            else
+            {
+                Finish();
+            }
+        }
+
+        /// <summary>
+        /// Records the completed load and finalizes its entry, unless the insertion already did. Runs
+        /// once, after both arrivals.
+        /// </summary>
+        public void Finish()
+        {
+            try
+            {
+                if (_finalized)
+                {
+                    BoundedLocalCache<K, Task<V>> cache = _owner.Cache;
+                    cache.StatsCounter.RecordLoadSuccess(cache.StatsTicker.Read() - StartTime);
+                }
+                else
+                {
+                    _owner.CompleteLoad(Key, Task, StartTime, recordLoad: true);
+                }
+            }
+            catch
+            {
+                // As with a continuation: nothing awaits the finalization.
+            }
+        }
     }
 
     /// <summary>Stores a future, replacing any prior mapping, and attaches the completion handler.</summary>
@@ -251,77 +377,48 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             }
             return;
         }
-        future.ContinueWith(t =>
+        future.ContinueWith(static (t, state) =>
         {
-            long loadTime = Cache.StatsTicker.Read() - startTime;
-            V? value = t.IsCompletedSuccessfully ? t.Result : null;
-            if (value == null)
-            {
-                // Record before removing, so an observer that sees the entry gone also sees the failure.
-                if (recordLoad)
-                {
-                    Cache.StatsCounter.RecordLoadFailure(loadTime);
-                }
-                Cache.Remove(key, future);
-            }
-            else
-            {
-                try
-                {
-                    // Re-weigh the entry and start its expiry timers now that the value is ready.
-                    Cache.FinalizeAsyncCompletion(key, future);
-                    if (recordLoad)
-                    {
-                        Cache.StatsCounter.RecordLoadSuccess(loadTime);
-                    }
-                }
-                catch
-                {
-                    if (recordLoad)
-                    {
-                        Cache.StatsCounter.RecordLoadFailure(loadTime);
-                    }
-                    Cache.Remove(key, future);
-                }
-            }
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            var (cache, key, startTime, recordLoad) = ((LocalAsyncCache<K, V>, K, long, bool))state!;
+            cache.CompleteLoad(key, (Task<V>)t, startTime, recordLoad);
+        }, (this, key, startTime, recordLoad), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>
-    /// Completes <paramref name="tcs"/> with the outcome of <paramref name="source"/>: a fault, a
-    /// cancellation or a result (including <c>null</c>, which <see cref="HandleCompletion"/> then
-    /// removes and records as a failure, as Caffeine does) is propagated.
+    /// Finalizes the entry of a completed future: a failed or null-completing future removes the entry
+    /// (only if still mapped to it); a value re-weighs the entry and starts its expiry timers.
     /// </summary>
-    private static void Link(Task<V?> source, TaskCompletionSource<V> tcs)
+    private void CompleteLoad(K key, Task<V> future, long startTime, bool recordLoad)
     {
-        source.ContinueWith(static (t, state) =>
+        long loadTime = Cache.StatsTicker.Read() - startTime;
+        V? value = future.IsCompletedSuccessfully ? future.Result : null;
+        if (value == null)
         {
-            var tcs = (TaskCompletionSource<V>)state!;
-            if (t.IsFaulted)
+            // Record before removing, so an observer that sees the entry gone also sees the failure.
+            if (recordLoad)
             {
-                tcs.TrySetException(t.Exception!.InnerExceptions);
+                Cache.StatsCounter.RecordLoadFailure(loadTime);
             }
-            else if (t.IsCanceled)
-            {
-                tcs.TrySetCanceled();
-            }
-            else
-            {
-                tcs.TrySetResult(t.Result!);
-            }
-        }, tcs, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-    }
-
-    /// <summary>Runs a synchronous mapping on the cache executor, producing a Task.</summary>
-    private protected Task<V?> RunOnExecutor(Func<V?> mapping)
-    {
-        var tcs = new TaskCompletionSource<V?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Cache.Executor.Execute(() =>
+            Cache.Remove(key, future);
+            return;
+        }
+        try
         {
-            try { tcs.TrySetResult(mapping()); }
-            catch (Exception e) { tcs.TrySetException(e); }
-        });
-        return tcs.Task;
+            Cache.FinalizeAsyncCompletion(key, future);
+            if (recordLoad)
+            {
+                Cache.StatsCounter.RecordLoadSuccess(loadTime);
+            }
+        }
+        catch
+        {
+            if (recordLoad)
+            {
+                Cache.StatsCounter.RecordLoadFailure(loadTime);
+            }
+            Cache.Remove(key, future);
+        }
     }
 
     public Task<IReadOnlyDictionary<K, V>> GetAll(

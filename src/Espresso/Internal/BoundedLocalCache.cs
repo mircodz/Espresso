@@ -2374,21 +2374,29 @@ internal sealed class BoundedLocalCache<K, V>
     }
 
     public V? ComputeIfAbsent(K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad = true)
-        => ComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, onInserted: null);
-
-    /// <summary>
-    /// Like <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool)"/>; when this call installs the mapping
-    /// function's value, <paramref name="onInserted"/> runs once the entry is published, outside the map's
-    /// lock but before the insertion's policy work is submitted, so work that it starts (an async load) is
-    /// never queued behind that maintenance. The callback must not throw. If the inserted async future
-    /// has completed with a value by the time the callback returns, the insertion finalizes the entry's
-    /// weight and expiration itself and reports it through <see cref="IInsertionCallback.OnFinalized"/>.
-    /// </summary>
-    internal V? ComputeIfAbsent(K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad, IInsertionCallback? onInserted)
     {
         ThrowIfKeyNull(key);
         ArgumentNullException.ThrowIfNull(mappingFunction);
+        return ComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, insertion: null);
+    }
 
+    /// <summary>
+    /// Like <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool)"/>, but on a miss installs
+    /// <paramref name="insertion"/>'s placeholder (recording the miss, but no load: the placeholder's own
+    /// completion records it). Once the entry is published, <see cref="IInsertionCallback{V}.OnInserted"/>
+    /// runs outside the map's lock but before the insertion's policy work is submitted, so work that it
+    /// starts (an async load) is never queued behind that maintenance. If the placeholder has completed
+    /// with a value by the time the callback returns, the insertion finalizes the entry's weight and
+    /// expiration itself and reports it through <see cref="IInsertionCallback{V}.OnFinalized"/>.
+    /// </summary>
+    internal V? ComputeIfAbsent(K key, IInsertionCallback<V> insertion, bool recordStats)
+    {
+        ThrowIfKeyNull(key);
+        return ComputeIfAbsent(key, mappingFunction: null, recordStats, recordLoad: false, insertion);
+    }
+
+    private V? ComputeIfAbsent(K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad, IInsertionCallback<V>? insertion)
+    {
         Node<K, V>? existing = _data.GetOrDefault(key);
         long readNow = _ticker.Read();
         if (existing != null)
@@ -2410,11 +2418,11 @@ internal sealed class BoundedLocalCache<K, V>
             }
         }
 
-        return DoComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, readNow, onInserted);
+        return DoComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, readNow, insertion);
     }
 
     /// <summary>
-    /// The miss path of <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool, IInsertionCallback)"/>. An absent
+    /// The miss path of <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool, IInsertionCallback{V})"/>. An absent
     /// key is loaded under the bin lock. A present node is re-validated under its own monitor (which
     /// optimized puts use), and if it has expired it is recomputed while that monitor is held: a
     /// replacement is weighed and timed before the node is mutated, while a null or throwing
@@ -2422,7 +2430,7 @@ internal sealed class BoundedLocalCache<K, V>
     /// eviction either way.
     /// </summary>
     private V? DoComputeIfAbsent(
-        K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad, long now, IInsertionCallback? onInserted)
+        K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad, long now, IInsertionCallback<V>? insertion)
     {
         V? oldValue = null;
         V? newValue = null;
@@ -2436,7 +2444,7 @@ internal sealed class BoundedLocalCache<K, V>
         {
             if (n == null)
             {
-                newValue = recordStats ? LoadWithStats(key, mappingFunction, recordLoad) : mappingFunction(key);
+                newValue = Map(key, mappingFunction, insertion, recordStats, recordLoad);
                 if (newValue == null)
                 {
                     DiscardRefreshForKey(k);
@@ -2471,7 +2479,7 @@ internal sealed class BoundedLocalCache<K, V>
                 object keyRef = n.KeyReference;
                 try
                 {
-                    newValue = recordStats ? LoadWithStats(key, mappingFunction, recordLoad) : mappingFunction(key);
+                    newValue = Map(key, mappingFunction, insertion, recordStats, recordLoad);
                     if (newValue == null)
                     {
                         DiscardRefresh(keyRef);
@@ -2514,13 +2522,13 @@ internal sealed class BoundedLocalCache<K, V>
             }
         });
 
-        if ((node != null) && (newValue != null) && (onInserted != null))
+        if ((node != null) && (newValue != null) && (insertion != null))
         {
-            // This call installed the value: start the dependent work before the policy work below.
-            onInserted.OnInserted();
+            // This call installed the placeholder: start the dependent work before the policy work below.
+            insertion.OnInserted();
             if (_isAsync && !IsComputingAsync(newValue) && TryFinalizeInsertion(node, key, newValue, ref newWeight))
             {
-                onInserted.OnFinalized();
+                insertion.OnFinalized();
             }
         }
         if (cause != null)
@@ -2611,6 +2619,20 @@ internal sealed class BoundedLocalCache<K, V>
         {
             return false; // the completion finalizes it, or removes it if the callback throws again
         }
+    }
+
+    /// <summary>
+    /// Produces the value a computing insertion installs: the insertion's placeholder (recording the
+    /// miss) or the mapping function's value (see <see cref="LoadWithStats"/>).
+    /// </summary>
+    private V? Map(K key, Func<K, V?>? mappingFunction, IInsertionCallback<V>? insertion, bool recordStats, bool recordLoad)
+    {
+        if (insertion != null)
+        {
+            if (recordStats) _statsCounter.RecordMisses(1);
+            return insertion.Placeholder;
+        }
+        return recordStats ? LoadWithStats(key, mappingFunction!, recordLoad) : mappingFunction!(key);
     }
 
     /// <summary>
@@ -3296,8 +3318,11 @@ internal sealed class BoundedLocalCache<K, V>
 /// <summary>
 /// Work that starts once a computation's value is published (see <c>BoundedLocalCache.ComputeIfAbsent</c>).
 /// </summary>
-internal interface IInsertionCallback
+internal interface IInsertionCallback<V>
 {
+    /// <summary>The value to install: an in-flight future (read under the map's lock).</summary>
+    V Placeholder { get; }
+
     /// <summary>Runs outside the map's lock, before the insertion's policy work; must not throw.</summary>
     void OnInserted();
 
