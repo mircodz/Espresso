@@ -2422,6 +2422,114 @@ internal sealed class BoundedLocalCache<K, V>
     }
 
     /// <summary>
+    /// The mapping of <see cref="DoComputeIfAbsent"/>, run under the bin lock: an absent key (or one whose
+    /// entry has expired or been collected) is computed; a live entry is returned as is.
+    /// </summary>
+    private Node<K, V>? ComputeAbsent(K k, Node<K, V>? n, ref AbsentComputation c)
+    {
+        if (n == null)
+        {
+            c.NewValue = Map(c.Key, c.MappingFunction, c.Insertion, c.RecordStats, c.RecordLoad);
+            if (c.NewValue == null)
+            {
+                DiscardRefreshForKey(k);
+                return null;
+            }
+            c.Now = _ticker.Read();
+            c.NewWeight = WeighEntry(c.Key, c.NewValue);
+            Node<K, V> created = NodeFactory.Create(_nodeFeatures, k, c.NewValue, c.NewWeight, c.Now);
+            SetVariableTime(created, ExpireAfterCreate(c.Key, c.NewValue, c.Now));
+            StampAsyncExpiryIfComputing(created, c.Now);
+            DiscardRefreshForKey(k);
+            return created;
+        }
+
+        lock (n)
+        {
+            c.OldValue = n.Value;
+            c.OldWeight = n.Weight;
+            if (c.OldValue == null)
+            {
+                c.Cause = RemovalCause.Collected;
+            }
+            else if (HasExpired(n, c.Now = _ticker.Read()) && !IsComputingAsync(c.OldValue))
+            {
+                c.Cause = RemovalCause.Expired;
+            }
+            else
+            {
+                return n; // a live entry won the race: this is a hit
+            }
+
+            object keyRef = n.KeyReference;
+            try
+            {
+                c.NewValue = Map(c.Key, c.MappingFunction, c.Insertion, c.RecordStats, c.RecordLoad);
+                if (c.NewValue == null)
+                {
+                    DiscardRefresh(keyRef);
+                    c.Removed = n;
+                    n.Retire();
+                    return null;
+                }
+                c.Now = _ticker.Read();
+                c.NewWeight = WeighEntry(c.Key, c.NewValue);
+                long varTime = ExpireAfterCreate(c.Key, c.NewValue, c.Now);
+                // Everything that can throw (user callbacks, and the refresh invalidation, which
+                // hashes the key) runs before the node is mutated, so a failure retires the node
+                // at the weight the policy credited.
+                DiscardRefresh(keyRef);
+
+                n.Value = c.NewValue;
+                n.Weight = c.NewWeight;
+                long expirationTime = IsComputingAsync(c.NewValue) ? (c.Now + AsyncExpiry) : c.Now;
+                if (_expiresAfterAccess) n.AccessTime = expirationTime;
+                if (_expiresAfterWrite || _refreshAfterWrite) n.WriteTime = expirationTime;
+                SetVariableTime(n, varTime);
+                return n;
+            }
+            catch (Exception e)
+            {
+                c.NewValue = null;
+                c.Failure = ExceptionDispatchInfo.Capture(e);
+                c.Removed = n;
+                n.Retire();
+                try
+                {
+                    DiscardRefresh(keyRef);
+                }
+                catch
+                {
+                    // The original failure is reported; the node is retired regardless.
+                }
+                return null;
+            }
+        }
+    }
+
+    /// <summary>The state of <see cref="DoComputeIfAbsent"/>'s mapping, passed by reference.</summary>
+    private struct AbsentComputation(
+        BoundedLocalCache<K, V> cache, K key, Func<K, V?>? mappingFunction, IInsertionCallback<V>? insertion,
+        bool recordStats, bool recordLoad, long now) : ConcurrentHashMap<K, Node<K, V>>.IRemapper
+    {
+        public readonly K Key = key;
+        public readonly Func<K, V?>? MappingFunction = mappingFunction;
+        public readonly IInsertionCallback<V>? Insertion = insertion;
+        public readonly bool RecordStats = recordStats;
+        public readonly bool RecordLoad = recordLoad;
+        public long Now = now;
+        public V? OldValue;
+        public V? NewValue;
+        public int OldWeight;
+        public int NewWeight;
+        public RemovalCause? Cause;
+        public Node<K, V>? Removed;
+        public ExceptionDispatchInfo? Failure;
+
+        public Node<K, V>? Remap(K k, Node<K, V>? n) => cache.ComputeAbsent(k, n, ref this);
+    }
+
+    /// <summary>
     /// The miss path of <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool, IInsertionCallback{V})"/>. An absent
     /// key is loaded under the bin lock. A present node is re-validated under its own monitor (which
     /// optimized puts use), and if it has expired it is recomputed while that monitor is held: a
@@ -2432,95 +2540,16 @@ internal sealed class BoundedLocalCache<K, V>
     private V? DoComputeIfAbsent(
         K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad, long now, IInsertionCallback<V>? insertion)
     {
-        V? oldValue = null;
-        V? newValue = null;
-        int oldWeight = 0;
-        int newWeight = 0;
-        RemovalCause? cause = null;
-        Node<K, V>? removed = null;
-        ExceptionDispatchInfo? failure = null;
-
-        Node<K, V>? node = _data.Compute(key, (k, n) =>
-        {
-            if (n == null)
-            {
-                newValue = Map(key, mappingFunction, insertion, recordStats, recordLoad);
-                if (newValue == null)
-                {
-                    DiscardRefreshForKey(k);
-                    return null;
-                }
-                now = _ticker.Read();
-                newWeight = WeighEntry(key, newValue);
-                Node<K, V> created = NodeFactory.Create(_nodeFeatures, k, newValue, newWeight, now);
-                SetVariableTime(created, ExpireAfterCreate(key, newValue, now));
-                StampAsyncExpiryIfComputing(created, now);
-                DiscardRefreshForKey(k);
-                return created;
-            }
-
-            lock (n)
-            {
-                oldValue = n.Value;
-                oldWeight = n.Weight;
-                if (oldValue == null)
-                {
-                    cause = RemovalCause.Collected;
-                }
-                else if (HasExpired(n, now = _ticker.Read()) && !IsComputingAsync(oldValue))
-                {
-                    cause = RemovalCause.Expired;
-                }
-                else
-                {
-                    return n; // a live entry won the race: this is a hit
-                }
-
-                object keyRef = n.KeyReference;
-                try
-                {
-                    newValue = Map(key, mappingFunction, insertion, recordStats, recordLoad);
-                    if (newValue == null)
-                    {
-                        DiscardRefresh(keyRef);
-                        removed = n;
-                        n.Retire();
-                        return null;
-                    }
-                    now = _ticker.Read();
-                    newWeight = WeighEntry(key, newValue);
-                    long varTime = ExpireAfterCreate(key, newValue, now);
-                    // Everything that can throw (user callbacks, and the refresh invalidation, which
-                    // hashes the key) runs before the node is mutated, so a failure retires the node
-                    // at the weight the policy credited.
-                    DiscardRefresh(keyRef);
-
-                    n.Value = newValue;
-                    n.Weight = newWeight;
-                    long expirationTime = IsComputingAsync(newValue) ? (now + AsyncExpiry) : now;
-                    if (_expiresAfterAccess) n.AccessTime = expirationTime;
-                    if (_expiresAfterWrite || _refreshAfterWrite) n.WriteTime = expirationTime;
-                    SetVariableTime(n, varTime);
-                    return n;
-                }
-                catch (Exception e)
-                {
-                    newValue = null;
-                    failure = ExceptionDispatchInfo.Capture(e);
-                    removed = n;
-                    n.Retire();
-                    try
-                    {
-                        DiscardRefresh(keyRef);
-                    }
-                    catch
-                    {
-                        // The original failure is reported; the node is retired regardless.
-                    }
-                    return null;
-                }
-            }
-        });
+        var c = new AbsentComputation(this, key, mappingFunction, insertion, recordStats, recordLoad, now);
+        Node<K, V>? node = _data.Compute(key, ref c);
+        V? oldValue = c.OldValue;
+        V? newValue = c.NewValue;
+        int oldWeight = c.OldWeight;
+        int newWeight = c.NewWeight;
+        RemovalCause? cause = c.Cause;
+        Node<K, V>? removed = c.Removed;
+        ExceptionDispatchInfo? failure = c.Failure;
+        now = c.Now;
 
         if ((node != null) && (newValue != null) && (insertion != null))
         {
