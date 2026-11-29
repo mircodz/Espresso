@@ -10,8 +10,8 @@ using Xunit;
 namespace Espresso.Tests;
 
 /// <summary>
-/// <see cref="CoalescingBulkLoader{K,V}"/> coalesces single-key loads into bulk calls (the DataLoader
-/// pattern, Caffeine's <c>examples/coalescing-bulkloader-reactor</c>). A manual scheduler makes the
+/// <see cref="CoalescingBulkLoader{K,V}"/> coalesces single-key loads into bulk calls (like Caffeine's
+/// <c>examples/coalescing-bulkloader-reactor</c>). A manual scheduler makes the
 /// delay-driven flushes deterministic: firing it runs the flush, and so the bulk call, inline.
 /// </summary>
 public sealed class CoalescingBulkLoaderTest

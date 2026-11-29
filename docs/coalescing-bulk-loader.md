@@ -1,7 +1,7 @@
 # Coalescing bulk loader
 
 `CoalescingBulkLoader<K, V>` is an `IAsyncCacheLoader<K, V>` that turns many independent single-key
-misses into one bulk call (the DataLoader pattern): the keys requested by concurrent `Get`s within a
+misses into one bulk call: the keys requested by concurrent `Get`s within a
 short window are collected into a batch, and the batch is loaded with one call to your bulk function.
 
 ```csharp

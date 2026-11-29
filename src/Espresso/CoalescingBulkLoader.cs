@@ -9,7 +9,7 @@ namespace Espresso;
 
 /// <summary>
 /// An <see cref="IAsyncCacheLoader{K,V}"/> that coalesces independent single-key loads into bulk
-/// loads (the "DataLoader" pattern): the misses of many concurrent
+/// loads: the misses of many concurrent
 /// <see cref="IAsyncLoadingCache{K,V}.Get(K)"/> calls that arrive within a short window are served by
 /// one call to a bulk function, turning N remote lookups into one. It is a loader decorator; the cache
 /// itself is unchanged.
