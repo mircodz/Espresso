@@ -11,8 +11,8 @@ namespace Espresso.Tests;
 
 /// <summary>
 /// <see cref="CoalescingBulkLoader{K,V}"/> coalesces single-key loads into bulk calls (like Caffeine's
-/// <c>examples/coalescing-bulkloader-reactor</c>). A manual scheduler makes the
-/// delay-driven flushes deterministic: firing it runs the flush, and so the bulk call, inline.
+/// <c>examples/coalescing-bulkloader-reactor</c>). A manual scheduler makes the delay-driven flushes
+/// deterministic: firing it runs the flush, and so the bulk call, inline.
 /// </summary>
 public sealed class CoalescingBulkLoaderTest
 {
@@ -324,9 +324,11 @@ public sealed class CoalescingBulkLoaderTest
         using var loader = new CoalescingBulkLoader<int, string>(
             bulk.Load, 10, Long, comparer: new ThrowingComparer(), scheduler: scheduler);
 
-        Assert.IsType<InvalidOperationException>(Record.Exception(() => { loader.AsyncLoad(-1, CancellationToken.None); }));
+        Assert.IsType<InvalidOperationException>(
+            Record.Exception(() => { loader.AsyncLoad(-1, CancellationToken.None); }));
         Task<string?> task = loader.AsyncLoad(1, CancellationToken.None);
-        Assert.IsType<InvalidOperationException>(Record.Exception(() => { loader.AsyncLoad(-2, CancellationToken.None); }));
+        Assert.IsType<InvalidOperationException>(
+            Record.Exception(() => { loader.AsyncLoad(-2, CancellationToken.None); }));
 
         Assert.Equal(1, scheduler.Fire());
         Assert.Equal("v1", await task.WaitAsync(Timeout));
@@ -489,7 +491,8 @@ public sealed class CoalescingBulkLoaderTest
 
         Assert.Equal(new[] { 2, 3 }, Assert.Single(bulk.Calls).OrderBy(k => k));
         Assert.Equal(new[] { "v2", "v3" }, await Task.WhenAll(sharedKept, kept).WaitAsync(Timeout));
-        Assert.Equal(cts.Token, (await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled)).CancellationToken);
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        Assert.Equal(cts.Token, error.CancellationToken);
     }
 
     [Fact]
@@ -525,8 +528,9 @@ public sealed class CoalescingBulkLoaderTest
 
         Assert.True(task.IsCanceled);
         Assert.Equal(0, scheduler.ScheduleCount);
-        Assert.True((await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => loader.AsyncLoadAll(new[] { 1 }, new CancellationToken(canceled: true)))).CancellationToken.IsCancellationRequested);
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => loader.AsyncLoadAll(new[] { 1 }, new CancellationToken(canceled: true)));
+        Assert.True(error.CancellationToken.IsCancellationRequested);
         Assert.Empty(bulk.Calls);
     }
 
@@ -645,7 +649,8 @@ public sealed class CoalescingBulkLoaderTest
         var bulk = new Bulk { Override = (keys, _) => Task.FromResult(Bulk.Values(keys.Append(100 + keys.First()))) };
         using var loader = NewLoader(bulk, new ManualScheduler(), maxBatchSize: 2);
 
-        IReadOnlyDictionary<int, string> result = await loader.AsyncLoadAll(new[] { 1, 2, 1, 3 }, CancellationToken.None);
+        IReadOnlyDictionary<int, string> result =
+            await loader.AsyncLoadAll(new[] { 1, 2, 1, 3 }, CancellationToken.None);
 
         Assert.Equal(new[] { 1, 2, 3 }, bulk.Calls.SelectMany(c => c).OrderBy(k => k));
         Assert.Equal(new[] { 1, 2, 3, 101, 103 }, result.Keys.OrderBy(k => k));
@@ -699,7 +704,8 @@ public sealed class CoalescingBulkLoaderTest
     {
         var inner = new BulkOnlyLoader();
         var scheduler = new ManualScheduler();
-        using var loader = new CoalescingBulkLoader<int, string>(inner, maxBatchSize: 10, maxDelay: Long, scheduler: scheduler);
+        using var loader = new CoalescingBulkLoader<int, string>(
+            inner, maxBatchSize: 10, maxDelay: Long, scheduler: scheduler);
 
         Task<string?> a = loader.AsyncLoad(1, CancellationToken.None);
         Task<string?> b = loader.AsyncLoad(2, CancellationToken.None);
@@ -796,8 +802,10 @@ public sealed class CoalescingBulkLoaderTest
         Assert.Equal(new[] { "v1", "v2" }, await Task.WhenAll(a, b).WaitAsync(Timeout));
         Assert.Equal(0, scheduler.Fire()); // the batch's timer was canceled
         Assert.Single(bulk.Calls);
-        Assert.IsType<ObjectDisposedException>(Record.Exception(() => { loader.AsyncLoad(3, CancellationToken.None); }));
-        Assert.IsType<ObjectDisposedException>(Record.Exception(() => { loader.AsyncLoadAll(new[] { 3 }, CancellationToken.None); }));
+        Assert.IsType<ObjectDisposedException>(
+            Record.Exception(() => { loader.AsyncLoad(3, CancellationToken.None); }));
+        Assert.IsType<ObjectDisposedException>(
+            Record.Exception(() => { loader.AsyncLoadAll(new[] { 3 }, CancellationToken.None); }));
         await loader.DisposeAsync();
     }
 

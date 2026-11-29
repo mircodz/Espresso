@@ -9,10 +9,9 @@ namespace Espresso;
 
 /// <summary>
 /// An <see cref="IAsyncCacheLoader{K,V}"/> that coalesces independent single-key loads into bulk
-/// loads: the misses of many concurrent
-/// <see cref="IAsyncLoadingCache{K,V}.Get(K)"/> calls that arrive within a short window are served by
-/// one call to a bulk function, turning N remote lookups into one. It is a loader decorator; the cache
-/// itself is unchanged.
+/// loads: the misses of many concurrent <see cref="IAsyncLoadingCache{K,V}.Get(K)"/> calls that arrive
+/// within a short window are served by one call to a bulk function, turning N remote lookups into one.
+/// It is a loader decorator; the cache itself is unchanged.
 /// <para>
 /// <b>Batching.</b> <see cref="AsyncLoad"/> and <see cref="AsyncReload"/> add the key to the current
 /// pending batch and return a task for its value. A batch is flushed when it holds
@@ -20,9 +19,9 @@ namespace Espresso;
 /// <see cref="AsyncLoad"/>) or <c>maxDelay</c> after its first key arrived, whichever comes first.
 /// A <c>maxDelay</c> of <see cref="TimeSpan.Zero"/> flushes on the next thread-pool turn, which still
 /// groups a concurrent burst but only opportunistically (an idle pool may flush after a few keys); a
-/// small positive delay batches more reliably. Keys are de-duplicated within a batch with the loader's comparer, and every
-/// caller waiting on a key observes the same outcome. Refresh-after-write reloads go through the same
-/// batches, so stale entries are reloaded in bulk as well.
+/// small positive delay batches more reliably. Keys are de-duplicated within a batch with the
+/// loader's comparer, and every caller waiting on a key observes the same outcome. Refresh-after-write
+/// reloads go through the same batches, so stale entries are reloaded in bulk as well.
 /// </para>
 /// <para>
 /// <b>Outcomes.</b> Each key completes with the value the bulk function returned for it, or with
@@ -280,7 +279,8 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     /// fails. An empty key collection completes with an empty result without calling the bulk function.
     /// </summary>
     /// <exception cref="ObjectDisposedException">the loader has been disposed.</exception>
-    public Task<IReadOnlyDictionary<K, V>> AsyncLoadAll(IReadOnlyCollection<K> keys, CancellationToken cancellationToken)
+    public Task<IReadOnlyDictionary<K, V>> AsyncLoadAll(
+        IReadOnlyCollection<K> keys, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(keys);
         if (cancellationToken.IsCancellationRequested)
