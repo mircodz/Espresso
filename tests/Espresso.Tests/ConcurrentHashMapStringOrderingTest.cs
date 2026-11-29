@@ -31,7 +31,9 @@ public sealed class ConcurrentHashMapStringOrderingTest
         try
         {
             CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(writerCulture);
-            var map = new ConcurrentHashMap<string, string>(64);
+            // An initial capacity of 32 sizes the table to exactly 64 bins (JDK sizing), so every key
+            // chosen with `& 63` lands in the one bin under test.
+            var map = new ConcurrentHashMap<string, string>(32);
             foreach (string key in keys)
             {
                 map.Put(key, key);
@@ -39,6 +41,7 @@ public sealed class ConcurrentHashMapStringOrderingTest
 
             var table = (Array)typeof(ConcurrentHashMap<string, string>)
                 .GetField("_table", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(map)!;
+            Assert.Equal(64, table.Length);
             Assert.Equal("TreeBin", table.GetValue(bin)!.GetType().Name);
             Assert.Equal(first, map.GetOrDefault(first));
             Assert.Equal(second, map.GetOrDefault(second));

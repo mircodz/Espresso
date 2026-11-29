@@ -61,6 +61,7 @@ internal sealed class BoundedLocalCache<K, V>
     private readonly Ticker _statsTicker;
     private readonly IWeigher<K, V> _weigher;
     private readonly ICacheLoader<K, V>? _loader;
+    private readonly Func<K, V?>? _load; // the loader's Load, bound once so a read allocates no delegate
     private readonly bool _hasLoadAll;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -181,6 +182,7 @@ internal sealed class BoundedLocalCache<K, V>
         _statsTicker = config.StatsTicker;
         _weigher = config.Weigher;
         _loader = loader;
+        _load = (loader == null) ? null : loader.Load;
         _hasLoadAll = loader != null && LocalLoadingCache.HasLoadAll(loader);
 
         _evicts = config.Evicts;
@@ -2372,19 +2374,29 @@ internal sealed class BoundedLocalCache<K, V>
     }
 
     public V? ComputeIfAbsent(K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad = true)
-        => ComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, onInserted: null);
-
-    /// <summary>
-    /// Like <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool)"/>; when this call installs the mapping
-    /// function's value, <paramref name="onInserted"/> runs once the entry is published, outside the map's
-    /// lock but before the insertion's policy work is submitted, so work that it starts (an async load) is
-    /// never queued behind that maintenance. The callback must not throw.
-    /// </summary>
-    internal V? ComputeIfAbsent(K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad, IInsertionCallback? onInserted)
     {
         ThrowIfKeyNull(key);
         ArgumentNullException.ThrowIfNull(mappingFunction);
+        return ComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, insertion: null);
+    }
 
+    /// <summary>
+    /// Like <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool)"/>, but on a miss installs
+    /// <paramref name="insertion"/>'s placeholder (recording the miss, but no load: the placeholder's own
+    /// completion records it). Once the entry is published, <see cref="IInsertionCallback{V}.OnInserted"/>
+    /// runs outside the map's lock but before the insertion's policy work is submitted, so work that it
+    /// starts (an async load) is never queued behind that maintenance. If the placeholder has completed
+    /// with a value by the time the callback returns, the insertion finalizes the entry's weight and
+    /// expiration itself and reports it through <see cref="IInsertionCallback{V}.OnFinalized"/>.
+    /// </summary>
+    internal V? ComputeIfAbsent(K key, IInsertionCallback<V> insertion, bool recordStats)
+    {
+        ThrowIfKeyNull(key);
+        return ComputeIfAbsent(key, mappingFunction: null, recordStats, recordLoad: false, insertion);
+    }
+
+    private V? ComputeIfAbsent(K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad, IInsertionCallback<V>? insertion)
+    {
         Node<K, V>? existing = _data.GetOrDefault(key);
         long readNow = _ticker.Read();
         if (existing != null)
@@ -2406,11 +2418,119 @@ internal sealed class BoundedLocalCache<K, V>
             }
         }
 
-        return DoComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, readNow, onInserted);
+        return DoComputeIfAbsent(key, mappingFunction, recordStats, recordLoad, readNow, insertion);
     }
 
     /// <summary>
-    /// The miss path of <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool, IInsertionCallback)"/>. An absent
+    /// The mapping of <see cref="DoComputeIfAbsent"/>, run under the bin lock: an absent key (or one whose
+    /// entry has expired or been collected) is computed; a live entry is returned as is.
+    /// </summary>
+    private Node<K, V>? ComputeAbsent(K k, Node<K, V>? n, ref AbsentComputation c)
+    {
+        if (n == null)
+        {
+            c.NewValue = Map(c.Key, c.MappingFunction, c.Insertion, c.RecordStats, c.RecordLoad);
+            if (c.NewValue == null)
+            {
+                DiscardRefreshForKey(k);
+                return null;
+            }
+            c.Now = _ticker.Read();
+            c.NewWeight = WeighEntry(c.Key, c.NewValue);
+            Node<K, V> created = NodeFactory.Create(_nodeFeatures, k, c.NewValue, c.NewWeight, c.Now);
+            SetVariableTime(created, ExpireAfterCreate(c.Key, c.NewValue, c.Now));
+            StampAsyncExpiryIfComputing(created, c.Now);
+            DiscardRefreshForKey(k);
+            return created;
+        }
+
+        lock (n)
+        {
+            c.OldValue = n.Value;
+            c.OldWeight = n.Weight;
+            if (c.OldValue == null)
+            {
+                c.Cause = RemovalCause.Collected;
+            }
+            else if (HasExpired(n, c.Now = _ticker.Read()) && !IsComputingAsync(c.OldValue))
+            {
+                c.Cause = RemovalCause.Expired;
+            }
+            else
+            {
+                return n; // a live entry won the race: this is a hit
+            }
+
+            object keyRef = n.KeyReference;
+            try
+            {
+                c.NewValue = Map(c.Key, c.MappingFunction, c.Insertion, c.RecordStats, c.RecordLoad);
+                if (c.NewValue == null)
+                {
+                    DiscardRefresh(keyRef);
+                    c.Removed = n;
+                    n.Retire();
+                    return null;
+                }
+                c.Now = _ticker.Read();
+                c.NewWeight = WeighEntry(c.Key, c.NewValue);
+                long varTime = ExpireAfterCreate(c.Key, c.NewValue, c.Now);
+                // Everything that can throw (user callbacks, and the refresh invalidation, which
+                // hashes the key) runs before the node is mutated, so a failure retires the node
+                // at the weight the policy credited.
+                DiscardRefresh(keyRef);
+
+                n.Value = c.NewValue;
+                n.Weight = c.NewWeight;
+                long expirationTime = IsComputingAsync(c.NewValue) ? (c.Now + AsyncExpiry) : c.Now;
+                if (_expiresAfterAccess) n.AccessTime = expirationTime;
+                if (_expiresAfterWrite || _refreshAfterWrite) n.WriteTime = expirationTime;
+                SetVariableTime(n, varTime);
+                return n;
+            }
+            catch (Exception e)
+            {
+                c.NewValue = null;
+                c.Failure = ExceptionDispatchInfo.Capture(e);
+                c.Removed = n;
+                n.Retire();
+                try
+                {
+                    DiscardRefresh(keyRef);
+                }
+                catch
+                {
+                    // The original failure is reported; the node is retired regardless.
+                }
+                return null;
+            }
+        }
+    }
+
+    /// <summary>The state of <see cref="DoComputeIfAbsent"/>'s mapping, passed by reference.</summary>
+    private struct AbsentComputation(
+        BoundedLocalCache<K, V> cache, K key, Func<K, V?>? mappingFunction, IInsertionCallback<V>? insertion,
+        bool recordStats, bool recordLoad, long now) : ConcurrentHashMap<K, Node<K, V>>.IRemapper
+    {
+        public readonly K Key = key;
+        public readonly Func<K, V?>? MappingFunction = mappingFunction;
+        public readonly IInsertionCallback<V>? Insertion = insertion;
+        public readonly bool RecordStats = recordStats;
+        public readonly bool RecordLoad = recordLoad;
+        public long Now = now;
+        public V? OldValue;
+        public V? NewValue;
+        public int OldWeight;
+        public int NewWeight;
+        public RemovalCause? Cause;
+        public Node<K, V>? Removed;
+        public ExceptionDispatchInfo? Failure;
+
+        public Node<K, V>? Remap(K k, Node<K, V>? n) => cache.ComputeAbsent(k, n, ref this);
+    }
+
+    /// <summary>
+    /// The miss path of <see cref="ComputeIfAbsent(K, Func{K, V}, bool, bool, IInsertionCallback{V})"/>. An absent
     /// key is loaded under the bin lock. A present node is re-validated under its own monitor (which
     /// optimized puts use), and if it has expired it is recomputed while that monitor is held: a
     /// replacement is weighed and timed before the node is mutated, while a null or throwing
@@ -2418,102 +2538,27 @@ internal sealed class BoundedLocalCache<K, V>
     /// eviction either way.
     /// </summary>
     private V? DoComputeIfAbsent(
-        K key, Func<K, V?> mappingFunction, bool recordStats, bool recordLoad, long now, IInsertionCallback? onInserted)
+        K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad, long now, IInsertionCallback<V>? insertion)
     {
-        V? oldValue = null;
-        V? newValue = null;
-        int oldWeight = 0;
-        int newWeight = 0;
-        RemovalCause? cause = null;
-        Node<K, V>? removed = null;
-        ExceptionDispatchInfo? failure = null;
+        var c = new AbsentComputation(this, key, mappingFunction, insertion, recordStats, recordLoad, now);
+        Node<K, V>? node = _data.Compute(key, ref c);
+        V? oldValue = c.OldValue;
+        V? newValue = c.NewValue;
+        int oldWeight = c.OldWeight;
+        int newWeight = c.NewWeight;
+        RemovalCause? cause = c.Cause;
+        Node<K, V>? removed = c.Removed;
+        ExceptionDispatchInfo? failure = c.Failure;
+        now = c.Now;
 
-        Node<K, V>? node = _data.Compute(key, (k, n) =>
+        if ((node != null) && (newValue != null) && (insertion != null))
         {
-            if (n == null)
+            // This call installed the placeholder: start the dependent work before the policy work below.
+            insertion.OnInserted();
+            if (_isAsync && !IsComputingAsync(newValue) && TryFinalizeInsertion(node, key, newValue, ref newWeight))
             {
-                newValue = recordStats ? LoadWithStats(key, mappingFunction, recordLoad) : mappingFunction(key);
-                if (newValue == null)
-                {
-                    DiscardRefreshForKey(k);
-                    return null;
-                }
-                now = _ticker.Read();
-                newWeight = WeighEntry(key, newValue);
-                Node<K, V> created = NodeFactory.Create(_nodeFeatures, k, newValue, newWeight, now);
-                SetVariableTime(created, ExpireAfterCreate(key, newValue, now));
-                StampAsyncExpiryIfComputing(created, now);
-                DiscardRefreshForKey(k);
-                return created;
+                insertion.OnFinalized();
             }
-
-            lock (n)
-            {
-                oldValue = n.Value;
-                oldWeight = n.Weight;
-                if (oldValue == null)
-                {
-                    cause = RemovalCause.Collected;
-                }
-                else if (HasExpired(n, now = _ticker.Read()) && !IsComputingAsync(oldValue))
-                {
-                    cause = RemovalCause.Expired;
-                }
-                else
-                {
-                    return n; // a live entry won the race: this is a hit
-                }
-
-                object keyRef = n.KeyReference;
-                try
-                {
-                    newValue = recordStats ? LoadWithStats(key, mappingFunction, recordLoad) : mappingFunction(key);
-                    if (newValue == null)
-                    {
-                        DiscardRefresh(keyRef);
-                        removed = n;
-                        n.Retire();
-                        return null;
-                    }
-                    now = _ticker.Read();
-                    newWeight = WeighEntry(key, newValue);
-                    long varTime = ExpireAfterCreate(key, newValue, now);
-                    // Everything that can throw (user callbacks, and the refresh invalidation, which
-                    // hashes the key) runs before the node is mutated, so a failure retires the node
-                    // at the weight the policy credited.
-                    DiscardRefresh(keyRef);
-
-                    n.Value = newValue;
-                    n.Weight = newWeight;
-                    long expirationTime = IsComputingAsync(newValue) ? (now + AsyncExpiry) : now;
-                    if (_expiresAfterAccess) n.AccessTime = expirationTime;
-                    if (_expiresAfterWrite || _refreshAfterWrite) n.WriteTime = expirationTime;
-                    SetVariableTime(n, varTime);
-                    return n;
-                }
-                catch (Exception e)
-                {
-                    newValue = null;
-                    failure = ExceptionDispatchInfo.Capture(e);
-                    removed = n;
-                    n.Retire();
-                    try
-                    {
-                        DiscardRefresh(keyRef);
-                    }
-                    catch
-                    {
-                        // The original failure is reported; the node is retired regardless.
-                    }
-                    return null;
-                }
-            }
-        });
-
-        if ((node != null) && (newValue != null))
-        {
-            // This call installed the value: start the dependent work before the policy work below.
-            onInserted?.OnInserted();
         }
         if (cause != null)
         {
@@ -2552,6 +2597,71 @@ internal sealed class BoundedLocalCache<K, V>
             AfterWrite(new UpdateTask(this, node, newWeight - oldWeight, Access.Reload));
         }
         return newValue;
+    }
+
+    /// <summary>
+    /// Finalizes an inserted async future that completed with a value before its insertion submitted
+    /// the policy work (a load that completed synchronously once it was started), exactly as
+    /// <see cref="FinalizeAsyncCompletion"/> would once the completion ran: re-weighs the entry, starts
+    /// its expiry timers, and adds the weight difference to <paramref name="weight"/>, the weight the
+    /// insertion's task then credits. So the insertion is accounted for once, at its final weight,
+    /// instead of at the in-flight weight followed by a quiet same-instance update. Returns false,
+    /// leaving everything to the completion, if the entry was changed or removed meanwhile, has expired,
+    /// or a user callback (ticker, weigher, expiry) throws; nothing is mutated before those run.
+    /// </summary>
+    private bool TryFinalizeInsertion(Node<K, V> node, K key, V value, ref int weight)
+    {
+        try
+        {
+            int finalWeight = WeighEntry(key, value);
+            lock (node)
+            {
+                if (!ReferenceEquals(node.Value, value) || !node.IsAlive)
+                {
+                    return false;
+                }
+                long now = _ticker.Read();
+                if (HasExpired(node, now))
+                {
+                    return false;
+                }
+                long oldVarTime = node.VariableTime;
+                long varTime = IsExpirationDeferred(oldVarTime, now)
+                    ? ExpireAfterUpdate(node, key, value, now) // still the sentinel: charged as a create
+                    : oldVarTime;
+
+                int weightDifference = finalWeight - node.Weight;
+                node.Weight = finalWeight;
+                bool writeExceeds = ExceedsWriteTimeTolerance(node, now);
+                bool varExceeds = _expiresVariable && Math.Abs(varTime - oldVarTime) > ExpireTolerance;
+                if ((writeExceeds || varExceeds) && (_expiresAfterWrite || _refreshAfterWrite))
+                {
+                    node.WriteTime = now;
+                }
+                if (_expiresAfterAccess) node.AccessTime = now;
+                SetVariableTime(node, varTime);
+                weight += weightDifference;
+            }
+            return true;
+        }
+        catch
+        {
+            return false; // the completion finalizes it, or removes it if the callback throws again
+        }
+    }
+
+    /// <summary>
+    /// Produces the value a computing insertion installs: the insertion's placeholder (recording the
+    /// miss) or the mapping function's value (see <see cref="LoadWithStats"/>).
+    /// </summary>
+    private V? Map(K key, Func<K, V?>? mappingFunction, IInsertionCallback<V>? insertion, bool recordStats, bool recordLoad)
+    {
+        if (insertion != null)
+        {
+            if (recordStats) _statsCounter.RecordMisses(1);
+            return insertion.Placeholder;
+        }
+        return recordStats ? LoadWithStats(key, mappingFunction!, recordLoad) : mappingFunction!(key);
     }
 
     /// <summary>
@@ -2975,7 +3085,7 @@ internal sealed class BoundedLocalCache<K, V>
     V? ILoadingCache<K, V>.Get(K key)
     {
         RequireLoader();
-        return ComputeIfAbsent(key, k => _loader!.Load(k), recordStats: true);
+        return ComputeIfAbsent(key, _load!, recordStats: true);
     }
 
     IReadOnlyDictionary<K, V> ILoadingCache<K, V>.GetAll(IEnumerable<K> keys)
@@ -3237,10 +3347,20 @@ internal sealed class BoundedLocalCache<K, V>
 /// <summary>
 /// Work that starts once a computation's value is published (see <c>BoundedLocalCache.ComputeIfAbsent</c>).
 /// </summary>
-internal interface IInsertionCallback
+internal interface IInsertionCallback<V>
 {
+    /// <summary>The value to install: an in-flight future (read under the map's lock).</summary>
+    V Placeholder { get; }
+
     /// <summary>Runs outside the map's lock, before the insertion's policy work; must not throw.</summary>
     void OnInserted();
+
+    /// <summary>
+    /// Runs after <see cref="OnInserted"/> if the inserted async future completed with a value by then
+    /// and the insertion finalized its weight and expiration itself, so its completion must not finalize
+    /// the entry again; must not throw.
+    /// </summary>
+    void OnFinalized();
 }
 
 /// <summary>What an access records beyond the reorder.</summary>
