@@ -2036,8 +2036,10 @@ internal sealed class BoundedLocalCache<K, V>
                     c._sketch.Increment(_node.KeyReference);
                 }
                 // Link first so that a declined eviction (e.g. the node's weight dropped to zero
-                // before this task ran) leaves the live entry tracked by the policy.
-                if (_weight > c._windowMaximum)
+                // before this task ran) leaves the live entry tracked by the policy. The policy weight
+                // includes any update that drained before this task, as UpdateTask checks it.
+                long weight = _node.PolicyWeight;
+                if (weight > c._windowMaximum)
                 {
                     c._windowDeque.OfferFirst(_node);
                 }
@@ -2045,7 +2047,7 @@ internal sealed class BoundedLocalCache<K, V>
                 {
                     c._windowDeque.OfferLast(_node);
                 }
-                if (_weight > c._maximum)
+                if (weight > c._maximum)
                 {
                     c.EvictEntry(_node, RemovalCause.Size, c._ticker.Read());
                 }
@@ -2555,9 +2557,9 @@ internal sealed class BoundedLocalCache<K, V>
         {
             // This call installed the placeholder: start the dependent work before the policy work below.
             insertion.OnInserted();
-            if (_isAsync && !IsComputingAsync(newValue) && TryFinalizeInsertion(node, key, newValue, ref newWeight))
+            if (_isAsync && !IsComputingAsync(newValue))
             {
-                insertion.OnFinalized();
+                insertion.OnFinalized(TryFinalizeInsertion(node, key, newValue, ref newWeight));
             }
         }
         if (cause != null)
@@ -2605,49 +2607,72 @@ internal sealed class BoundedLocalCache<K, V>
     /// <see cref="FinalizeAsyncCompletion"/> would once the completion ran: re-weighs the entry, starts
     /// its expiry timers, and adds the weight difference to <paramref name="weight"/>, the weight the
     /// insertion's task then credits. So the insertion is accounted for once, at its final weight,
-    /// instead of at the in-flight weight followed by a quiet same-instance update. Returns false,
-    /// leaving everything to the completion, if the entry was changed or removed meanwhile, has expired,
-    /// or a user callback (ticker, weigher, expiry) throws; nothing is mutated before those run.
+    /// instead of at the in-flight weight followed by a quiet same-instance update. An entry that was
+    /// changed or removed meanwhile, or has expired, is left as it is. Returns false if a user callback
+    /// (weigher, ticker, expiry) throws, so the completion removes the entry and records the failure;
+    /// nothing is mutated before those run. The node is locked under the bin lock, as by
+    /// <see cref="FinalizeAsyncCompletion"/>.
     /// </summary>
     private bool TryFinalizeInsertion(Node<K, V> node, K key, V value, ref int weight)
     {
         try
         {
-            int finalWeight = WeighEntry(key, value);
-            lock (node)
+            var f = new InsertionFinalization { Cache = this, Node = node, Key = key, Value = value, Weight = WeighEntry(key, value) };
+            _data.ComputeIfPresent(key, static (Node<K, V> current, ref InsertionFinalization st) =>
             {
-                if (!ReferenceEquals(node.Value, value) || !node.IsAlive)
+                Node<K, V> n = st.Node;
+                if (!ReferenceEquals(current, n))
                 {
-                    return false;
+                    return current;
                 }
-                long now = _ticker.Read();
-                if (HasExpired(node, now))
+                BoundedLocalCache<K, V> c = st.Cache;
+                lock (n)
                 {
-                    return false;
-                }
-                long oldVarTime = node.VariableTime;
-                long varTime = IsExpirationDeferred(oldVarTime, now)
-                    ? ExpireAfterUpdate(node, key, value, now) // still the sentinel: charged as a create
-                    : oldVarTime;
+                    if (!ReferenceEquals(n.Value, st.Value) || !n.IsAlive)
+                    {
+                        return current;
+                    }
+                    long now = c._ticker.Read();
+                    if (c.HasExpired(n, now))
+                    {
+                        return current;
+                    }
+                    long oldVarTime = n.VariableTime;
+                    long varTime = c.IsExpirationDeferred(oldVarTime, now)
+                        ? c.ExpireAfterUpdate(n, st.Key, st.Value, now) // still the sentinel: charged as a create
+                        : oldVarTime;
 
-                int weightDifference = finalWeight - node.Weight;
-                node.Weight = finalWeight;
-                bool writeExceeds = ExceedsWriteTimeTolerance(node, now);
-                bool varExceeds = _expiresVariable && Math.Abs(varTime - oldVarTime) > ExpireTolerance;
-                if ((writeExceeds || varExceeds) && (_expiresAfterWrite || _refreshAfterWrite))
-                {
-                    node.WriteTime = now;
+                    st.WeightDifference = st.Weight - n.Weight;
+                    n.Weight = st.Weight;
+                    bool writeExceeds = c.ExceedsWriteTimeTolerance(n, now);
+                    bool varExceeds = c._expiresVariable && Math.Abs(varTime - oldVarTime) > ExpireTolerance;
+                    if ((writeExceeds || varExceeds) && (c._expiresAfterWrite || c._refreshAfterWrite))
+                    {
+                        n.WriteTime = now;
+                    }
+                    if (c._expiresAfterAccess) n.AccessTime = now;
+                    c.SetVariableTime(n, varTime);
                 }
-                if (_expiresAfterAccess) node.AccessTime = now;
-                SetVariableTime(node, varTime);
-                weight += weightDifference;
-            }
+                return current;
+            }, ref f);
+            weight += f.WeightDifference;
             return true;
         }
         catch
         {
-            return false; // the completion finalizes it, or removes it if the callback throws again
+            return false;
         }
+    }
+
+    /// <summary>The state of <see cref="TryFinalizeInsertion"/>, passed by reference.</summary>
+    private struct InsertionFinalization
+    {
+        public BoundedLocalCache<K, V> Cache;
+        public Node<K, V> Node;
+        public K Key;
+        public V Value;
+        public int Weight;
+        public int WeightDifference;
     }
 
     /// <summary>
@@ -3356,11 +3381,13 @@ internal interface IInsertionCallback<V>
     void OnInserted();
 
     /// <summary>
-    /// Runs after <see cref="OnInserted"/> if the inserted async future completed with a value by then
-    /// and the insertion finalized its weight and expiration itself, so its completion must not finalize
-    /// the entry again; must not throw.
+    /// Runs after <see cref="OnInserted"/> if the inserted async future completed with a value by then,
+    /// so the insertion finalized its weight and expiration itself (or found the entry changed, removed
+    /// or expired) and its completion must not finalize the entry again. <paramref name="succeeded"/> is
+    /// false if a user callback threw, so the completion removes the entry and records a load failure
+    /// instead; must not throw.
     /// </summary>
-    void OnFinalized();
+    void OnFinalized(bool succeeded);
 }
 
 /// <summary>What an access records beyond the reorder.</summary>

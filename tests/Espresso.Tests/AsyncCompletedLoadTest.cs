@@ -291,6 +291,91 @@ public sealed class AsyncCompletedLoadTest
         Assert.Equal(0, Field<long>(StoreOf(cache), "_weightedSize"));
     }
 
+    /// <summary>Throws from the first expiry evaluation only.</summary>
+    private sealed class ThrowOnceExpiry : IExpiry<int, string>
+    {
+        private int _calls;
+
+        public long ExpireAfterCreate(int key, string value, long currentTime) => Evaluate(Minute);
+
+        public long ExpireAfterUpdate(int key, string value, long currentTime, long currentDuration) => Evaluate(Minute);
+
+        public long ExpireAfterRead(int key, string value, long currentTime, long currentDuration) => currentDuration;
+
+        private long Evaluate(long duration) => (Interlocked.Increment(ref _calls) == 1)
+            ? throw new InvalidOperationException("expiry failure")
+            : duration;
+    }
+
+    [Theory]
+    [InlineData("weigher")]
+    [InlineData("expiry")]
+    public async Task CompletedLoad_WhoseCallbackThrowsOnce_IsRemovedAndRecordedAsAFailure(string callback)
+    {
+        int weighs = 0;
+        var builder = Cache.NewBuilder<int, string>().Executor(DirectExecutor.Instance).RecordStats();
+        if (callback == "weigher")
+        {
+            builder.MaximumWeight(100).Weigher((_, v) => (Interlocked.Increment(ref weighs) == 1)
+                ? throw new InvalidOperationException("weigher failure")
+                : v.Length);
+        }
+        else
+        {
+            builder.MaximumSize(100).ExpireAfter(new ThrowOnceExpiry());
+        }
+        var cache = builder.BuildAsync();
+
+        Task<string?> result = cache.Get(1, (_, _) => Task.FromResult<string?>("v"));
+        await WaitUntil(() => cache.Stats().LoadFailureCount == 1);
+
+        Assert.Equal("v", await result);
+        Assert.Null(cache.GetIfPresent(1)); // the callback is not retried, so the entry is not retained
+        Assert.Equal(1, cache.Stats().LoadFailureCount);
+        Assert.Equal(0, cache.Stats().LoadSuccessCount);
+        Assert.Equal(0, Field<long>(StoreOf(cache), "_weightedSize"));
+    }
+
+    [Theory]
+    [InlineData("replaced")]
+    [InlineData("invalidated")]
+    public async Task CompletedLoad_WhosePlaceholderIsNoLongerMapped_IsWeighedOnceAndRecordedAsASuccess(string change)
+    {
+        int weighs = 0;
+        IAsyncCache<int, string> cache = null!;
+        cache = Cache.NewBuilder<int, string>()
+            .MaximumWeight(100)
+            .Weigher((_, v) =>
+            {
+                if (v == "v") Interlocked.Increment(ref weighs);
+                return v.Length;
+            })
+            .Executor(DirectExecutor.Instance)
+            .RecordStats()
+            .BuildAsync();
+
+        Task<string?> result = cache.Get(1, (k, _) =>
+        {
+            if (change == "replaced")
+            {
+                cache.Put(k, Task.FromResult("other"));
+            }
+            else
+            {
+                cache.Invalidate(k);
+            }
+            return Task.FromResult<string?>("v");
+        });
+        await WaitUntil(() => cache.Stats().LoadSuccessCount == 1);
+
+        Assert.Equal("v", await result);
+        Task<string?>? current = cache.GetIfPresent(1);
+        Assert.Equal(change == "replaced" ? "other" : null, current == null ? null : await current);
+        Assert.Equal(1, Volatile.Read(ref weighs));
+        Assert.Equal(1, cache.Stats().LoadSuccessCount);
+        Assert.Equal(0, cache.Stats().LoadFailureCount);
+    }
+
     [Fact]
     public async Task LoadsCompletingConcurrentlyWithTheirInsertion_AreFinalizedOnce()
     {

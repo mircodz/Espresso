@@ -147,17 +147,17 @@ public sealed class AsyncLoadStartTest
     [Fact]
     public async Task InFlightSource_IsFinalizedOnce_OffTheThreadThatCompletesIt()
     {
-        var weighedWhileCompleting = new StrongBox<bool>();
-        var completing = new StrongBox<bool>();
+        var weighedInline = new StrongBox<bool>();
+        var completingThread = new StrongBox<int> { Value = -1 };
         int weighs = 0;
         var cache = Cache.NewBuilder<int, string>()
             .MaximumWeight(1_000)
             .Weigher((int _, string v) =>
             {
                 Interlocked.Increment(ref weighs);
-                if (Volatile.Read(ref completing.Value))
+                if (Volatile.Read(ref completingThread.Value) == Environment.CurrentManagedThreadId)
                 {
-                    weighedWhileCompleting.Value = true;
+                    weighedInline.Value = true;
                 }
                 return v.Length;
             })
@@ -168,15 +168,15 @@ public sealed class AsyncLoadStartTest
         Task<string?> future = cache.Get(1, (_, _) => source.Task);
         Assert.False(future.IsCompleted);
 
-        Volatile.Write(ref completing.Value, true);
+        Volatile.Write(ref completingThread.Value, Environment.CurrentManagedThreadId);
         source.SetResult("value");
-        Volatile.Write(ref completing.Value, false);
+        Volatile.Write(ref completingThread.Value, -1);
 
         Assert.Equal("value", await future.WaitAsync(Timeout));
         await WaitUntil(() => cache.Stats().LoadSuccessCount == 1);
         var store = StoreOf(cache);
         await WaitUntil(() => NodeOf(store, 1)?.Weight == 5);
-        Assert.False(weighedWhileCompleting.Value);
+        Assert.False(weighedInline.Value);
         Assert.Equal(5, NodeOf(store, 1)!.Weight);
         Assert.Equal(1, Volatile.Read(ref weighs));
         Assert.Equal(1, cache.Stats().LoadSuccessCount);

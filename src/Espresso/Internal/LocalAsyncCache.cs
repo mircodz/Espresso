@@ -163,6 +163,7 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
         private Task<V?>? _source;
         private int _arrivals = 2;
         private bool _finalized;
+        private bool _finalizationFailed;
 
         public PendingLoad(
             LocalAsyncCache<K, V> owner, K key, Func<K, V?>? function, Func<K, CancellationToken, Task<V?>>? asyncFunction)
@@ -213,7 +214,11 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
             }
         }
 
-        public void OnFinalized() => _finalized = true;
+        public void OnFinalized(bool succeeded)
+        {
+            _finalized = true;
+            _finalizationFailed = !succeeded;
+        }
 
         /// <summary>Records an arrival; returns whether it was the second (which finishes the load).</summary>
         public bool Arrive() => Interlocked.Decrement(ref _arrivals) == 0;
@@ -301,7 +306,17 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
                 if (_finalized)
                 {
                     BoundedLocalCache<K, Task<V>> cache = _owner.Cache;
-                    cache.StatsCounter.RecordLoadSuccess(cache.StatsTicker.Read() - StartTime);
+                    long loadTime = cache.StatsTicker.Read() - StartTime;
+                    if (_finalizationFailed)
+                    {
+                        // A user callback threw while finalizing: removed as a failed load, not retried.
+                        cache.StatsCounter.RecordLoadFailure(loadTime);
+                        cache.Remove(Key, Task);
+                    }
+                    else
+                    {
+                        cache.StatsCounter.RecordLoadSuccess(loadTime);
+                    }
                 }
                 else
                 {
