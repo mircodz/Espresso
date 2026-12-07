@@ -318,25 +318,44 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
             return Task.FromResult<IReadOnlyDictionary<K, V>>(new Dictionary<K, V>(_comparer));
         }
 
-        foreach (ChunkJob job in chunks)
+        // Admitted atomically: either every chunk is submitted, or none (the loader was disposed). The call
+        // itself also counts as outstanding until its result task completes.
+        bool[] start = new bool[chunks.Count];
+        lock (_lock)
         {
-            bool start;
-            lock (_lock)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _outstanding++;
+            for (int i = 0; i < chunks.Count; i++)
             {
-                if (_disposed)
-                {
-                    job.Abandon(new ObjectDisposedException(GetType().FullName));
-                    continue;
-                }
-                start = TryAcquireLocked(job);
-            }
-            if (start)
-            {
-                job.Run(); // a direct bulk call, as the caller asked for these keys now
+                start[i] = TryAcquireLocked(chunks[i]);
             }
         }
 
-        return (chunks.Count == 1) ? chunks[0].ResultTask : Merge(chunks, _comparer);
+        // Cancels the results at once, even of chunks still queued for a slot; a queued chunk releases its
+        // slot when it runs.
+        CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static (state, token) =>
+        {
+            foreach (ChunkJob job in (List<ChunkJob>)state!)
+            {
+                job.Cancel(token);
+            }
+        }, chunks);
+        for (int i = 0; i < chunks.Count; i++)
+        {
+            if (start[i])
+            {
+                chunks[i].Run(); // a direct bulk call, as the caller asked for these keys now
+            }
+        }
+
+        Task<IReadOnlyDictionary<K, V>> result = (chunks.Count == 1) ? chunks[0].ResultTask : Merge(chunks, _comparer);
+        result.ContinueWith(t =>
+        {
+            _ = t.Exception; // observed: a caller that dropped its task must not raise UnobservedTaskException
+            registration.Unregister();
+            Untrack();
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return result;
     }
 
     private static async Task<IReadOnlyDictionary<K, V>> Merge(List<ChunkJob> chunks, IEqualityComparer<K> comparer)
@@ -466,22 +485,31 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     private void Release()
     {
         Job? next;
-        TaskCompletionSource? drained = null;
         lock (_lock)
         {
-            _outstanding--;
             if (!_queued.TryDequeue(out next))
             {
                 _running--;
-            }
-            if (_disposed && (_outstanding == 0))
-            {
-                drained = _drained;
             }
         }
         if (next != null)
         {
             Dispatch(next);
+        }
+        Untrack();
+    }
+
+    /// <summary>Ends an outstanding job or <see cref="AsyncLoadAll"/> call, completing a pending drain.</summary>
+    private void Untrack()
+    {
+        TaskCompletionSource? drained = null;
+        lock (_lock)
+        {
+            _outstanding--;
+            if (_disposed && (_outstanding == 0))
+            {
+                drained = _drained;
+            }
         }
         drained?.TrySetResult();
     }
@@ -625,6 +653,12 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
             {
                 task = _owner._bulkLoad(_keys.Keys, CancellationToken.None);
             }
+            catch (OperationCanceledException e)
+            {
+                Cancel(e.CancellationToken);
+                _owner.Release();
+                return;
+            }
             catch (Exception e)
             {
                 Fail(new[] { e });
@@ -667,13 +701,7 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
                     {
                         token = e.CancellationToken;
                     }
-                    foreach (Waiter head in _keys.Values)
-                    {
-                        for (Waiter? w = head; w != null; w = w.Next)
-                        {
-                            w.CompleteCanceled(token);
-                        }
-                    }
+                    Cancel(token);
                 }
                 else if (task.Result is not { } result)
                 {
@@ -706,6 +734,17 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
             finally
             {
                 _owner.Release();
+            }
+        }
+
+        private void Cancel(CancellationToken token)
+        {
+            foreach (Waiter head in _keys.Values)
+            {
+                for (Waiter? w = head; w != null; w = w.Next)
+                {
+                    w.CompleteCanceled(token);
+                }
             }
         }
 
@@ -745,14 +784,16 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
 
         public void Cancel(CancellationToken token)
         {
+            // Completed under the lock, so AsyncLoad cannot enqueue a waiter whose cancellation is under
+            // way; its continuations run asynchronously.
             lock (_owner._lock)
             {
                 if (Batch is { Flushed: false } batch)
                 {
                     batch.Remove(this);
                 }
+                TrySetCanceled(token);
             }
-            TrySetCanceled(token);
         }
 
         public void Complete(V? value)
@@ -799,8 +840,8 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
 
         public Task<IReadOnlyDictionary<K, V>> ResultTask => _result.Task;
 
-        /// <summary>Fails a chunk that was never submitted.</summary>
-        public void Abandon(Exception error) => _result.TrySetException(error);
+        /// <summary>Cancels the chunk's result; its slot is released only once the job runs or completes.</summary>
+        public void Cancel(CancellationToken token) => _result.TrySetCanceled(token);
 
         public override void Run()
         {
@@ -814,6 +855,12 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
             try
             {
                 task = _owner._bulkLoad(_keys, _cancellationToken) ?? throw NullTaskError();
+            }
+            catch (OperationCanceledException e)
+            {
+                _result.TrySetCanceled(e.CancellationToken);
+                _owner.Release();
+                return;
             }
             catch (Exception e)
             {

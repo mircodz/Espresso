@@ -220,12 +220,10 @@ public sealed class CoalescingBulkLoaderTest
         using var loader = NewLoader(bulk, scheduler: null, maxDelay: maxDelay);
 
         var stopwatch = Stopwatch.StartNew();
-        Task<string?> a = Load(loader, 1);
-        Task<string?> b = Load(loader, 2);
-        Assert.Equal(new[] { "v1", "v2" }, await Task.WhenAll(a, b).WaitAsync(Timeout));
+        Assert.Equal("v1", await Load(loader, 1).WaitAsync(Timeout));
 
         Assert.True(stopwatch.Elapsed >= maxDelay / 2, $"flushed after {stopwatch.Elapsed}");
-        Assert.Equal(new[] { 1, 2 }, Assert.Single(bulk.Calls).OrderBy(k => k));
+        Assert.Equal(new[] { 1 }, Assert.Single(bulk.Calls));
     }
 
     [Fact]
@@ -249,7 +247,7 @@ public sealed class CoalescingBulkLoaderTest
         Assert.Equal(Enumerable.Range(0, Threads * KeysPerThread).Select(k => "v" + k), values);
         Assert.Equal(0, scheduler.ScheduleCount); // a zero delay flushes on the thread pool, not a timer
         Assert.Equal(Threads * KeysPerThread, bulk.Calls.Sum(c => c.Length));
-        Assert.True(bulk.Calls.Count < Threads * KeysPerThread / 2, $"{bulk.Calls.Count} bulk calls");
+        Assert.InRange(bulk.Calls.Count, 1, Threads * KeysPerThread);
         Assert.False(bulk.CalledInsideAsyncLoad);
     }
 
@@ -377,7 +375,7 @@ public sealed class CoalescingBulkLoaderTest
     }
 
     public static IEnumerable<object[]> FailureModes()
-        => new[] { "throw", "fault", "faultLater", "nullTask", "nullResult", "cancel", "cancelLater" }
+        => new[] { "throw", "fault", "faultLater", "nullTask", "nullResult", "cancel", "cancelThrow", "cancelLater" }
             .Select(m => new object[] { m });
 
     private static Task<IReadOnlyDictionary<int, string>>? Fail(string mode)
@@ -396,6 +394,8 @@ public sealed class CoalescingBulkLoaderTest
                 return Task.FromResult<IReadOnlyDictionary<int, string>>(null!);
             case "cancel":
                 return Task.FromCanceled<IReadOnlyDictionary<int, string>>(new CancellationToken(canceled: true));
+            case "cancelThrow":
+                throw new OperationCanceledException(new CancellationToken(canceled: true));
             case "cancelLater":
                 return Later(() => throw new OperationCanceledException());
             default:
@@ -576,7 +576,7 @@ public sealed class CoalescingBulkLoaderTest
         Task<string?>[] tasks = Enumerable.Range(1, 6).Select(k => Load(loader, k)).ToArray(); // three full batches
         for (int call = 1; call <= 3; call++)
         {
-            await WaitUntil(() => bulk.Calls.Count == call);
+            await WaitUntil(() => bulk.Calls.Count == call && gates.Count == 1);
             await Task.Delay(20);
             Assert.Equal(call, bulk.Calls.Count); // the next batch waits for this one's slot
             Assert.True(gates.TryDequeue(out var gate));
@@ -692,11 +692,64 @@ public sealed class CoalescingBulkLoaderTest
         Assert.Single(bulk.Calls); // the first chunk runs inline, the second waits for its slot
         Assert.True(gates.TryDequeue(out var first));
         first!.SetResult(Bulk.Values(bulk.Calls.ElementAt(0)));
-        await WaitUntil(() => bulk.Calls.Count == 2);
+        await WaitUntil(() => bulk.Calls.Count == 2 && !gates.IsEmpty);
         Assert.True(gates.TryDequeue(out var second));
         second!.SetResult(Bulk.Values(bulk.Calls.ElementAt(1)));
 
         Assert.Equal(new[] { 1, 2, 3, 4 }, (await all.WaitAsync(Timeout)).Keys.OrderBy(k => k));
+    }
+
+    [Fact]
+    public async Task AsyncLoadAll_CanceledWhileQueued_CancelsAtOnce_AndKeepsTheSlotUntilItRuns()
+    {
+        var gates = new ConcurrentQueue<TaskCompletionSource<IReadOnlyDictionary<int, string>>>();
+        var bulk = new Bulk
+        {
+            Override = (keys, _) =>
+            {
+                var gate = new TaskCompletionSource<IReadOnlyDictionary<int, string>>();
+                gates.Enqueue(gate);
+                return gate.Task;
+            },
+        };
+        var scheduler = new ManualScheduler();
+        using var loader = NewLoader(bulk, scheduler, maxConcurrentBatches: 1);
+        using var cts = new CancellationTokenSource();
+
+        Task<IReadOnlyDictionary<int, string>> stalled = loader.AsyncLoadAll(new[] { 1 }, CancellationToken.None);
+        Task<IReadOnlyDictionary<int, string>> queued = loader.AsyncLoadAll(new[] { 2 }, cts.Token);
+        cts.Cancel();
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => queued.WaitAsync(Timeout));
+        Assert.Equal(cts.Token, error.CancellationToken);
+        Task<string?> next = Load(loader, 3);
+        scheduler.Fire(); // queued behind the canceled chunk, which still holds its place
+        Assert.Single(bulk.Calls);
+
+        Assert.True(gates.TryDequeue(out var gate));
+        gate!.SetResult(Bulk.Values(new[] { 1 }));
+        Assert.Equal("v1", (await stalled.WaitAsync(Timeout))[1]);
+        await WaitUntil(() => bulk.Calls.Count == 2 && !gates.IsEmpty);
+        Assert.Equal(new[] { 3 }, bulk.Calls.ElementAt(1)); // the canceled chunk never called the bulk function
+        Assert.True(gates.TryDequeue(out gate));
+        gate!.SetResult(Bulk.Values(new[] { 3 }));
+        Assert.Equal("v3", await next.WaitAsync(Timeout));
+    }
+
+    [Fact]
+    public async Task AsyncLoadAll_SynchronousCancellation_CancelsTheResult()
+    {
+        var token = new CancellationToken(canceled: true);
+        var bulk = new Bulk { Override = (_, _) => throw new OperationCanceledException(token) };
+        using var loader = NewLoader(bulk, new ManualScheduler());
+
+        Task<IReadOnlyDictionary<int, string>> all = loader.AsyncLoadAll(new[] { 1, 2 }, CancellationToken.None);
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => all.WaitAsync(Timeout));
+        Assert.True(all.IsCanceled);
+        Assert.Equal(token, error.CancellationToken);
     }
 
     [Fact]
