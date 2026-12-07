@@ -1487,12 +1487,13 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
         }
     }
 
-    private TValue? Apply(Func<TKey, TValue?, TValue?> remappingFunction, TKey key, TValue? value)
+    private TValue? Apply<TRemapper>(ref TRemapper remapper, TKey key, TValue? value)
+        where TRemapper : struct, IRemapper
     {
         ComputeGuard.Frames frames = ComputeGuard.Enter(_guardId);
         try
         {
-            return remappingFunction(key, value);
+            return remapper.Remap(key, value);
         }
         finally
         {
@@ -1514,7 +1515,11 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
     }
 
     public TValue? ComputeIfPresent(TKey key, Func<TKey, TValue, TValue?> remappingFunction)
-        => ComputeInternal(key, remappingFunction, onlyIfPresent: true);
+    {
+        // Only a present value is remapped, so the function never sees null.
+        var remapper = new DelegateRemapper(remappingFunction!);
+        return ComputeInternal(key, ref remapper, onlyIfPresent: true);
+    }
 
     // Remap callback taking caller state by ref, so hot callers avoid allocating a capturing closure.
     public delegate TValue? PresentRemapper<TState>(TValue current, ref TState state);
@@ -1623,9 +1628,33 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
     }
 
     public TValue? Compute(TKey key, Func<TKey, TValue?, TValue?> remappingFunction)
-        => ComputeInternal(key, remappingFunction, onlyIfPresent: false);
+    {
+        var remapper = new DelegateRemapper(remappingFunction);
+        return ComputeInternal(key, ref remapper, onlyIfPresent: false);
+    }
 
-    private TValue? ComputeInternal(TKey key, Delegate remapping, bool onlyIfPresent)
+    /// <summary>
+    /// A remapping for <see cref="Compute{TRemapper}"/>, given the key and its current value (null if
+    /// absent). Being a struct passed by reference, it carries the caller's state in and its results
+    /// out without allocating a closure.
+    /// </summary>
+    public interface IRemapper
+    {
+        TValue? Remap(TKey key, TValue? current);
+    }
+
+    /// <summary>Like <see cref="Compute(TKey, Func{TKey, TValue, TValue})"/>, without a delegate.</summary>
+    public TValue? Compute<TRemapper>(TKey key, ref TRemapper remapper)
+        where TRemapper : struct, IRemapper
+        => ComputeInternal(key, ref remapper, onlyIfPresent: false);
+
+    private readonly struct DelegateRemapper(Func<TKey, TValue?, TValue?> remappingFunction) : IRemapper
+    {
+        public TValue? Remap(TKey key, TValue? current) => remappingFunction(key, current);
+    }
+
+    private TValue? ComputeInternal<TRemapper>(TKey key, ref TRemapper remapper, bool onlyIfPresent)
+        where TRemapper : struct, IRemapper
     {
         int h = HashOf(key);
         Node?[] tab = _table;
@@ -1651,7 +1680,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                     Node? replacement = null;
                     try
                     {
-                        computed = Apply((Func<TKey, TValue?, TValue?>)remapping, key, null);
+                        computed = Apply(ref remapper, key, null);
                         if (computed != null)
                         {
                             replacement = new Node(h, key, computed, null);
@@ -1692,7 +1721,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                     TreeNode? p = root?.FindTreeNode(h, key, this);
                     if (p != null)
                     {
-                        val = Apply((Func<TKey, TValue?, TValue?>)remapping, key, p.Value);
+                        val = Apply(ref remapper, key, p.Value);
                         if (val != null)
                         {
                             Volatile.Write(ref p.Value, val);
@@ -1708,7 +1737,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                     }
                     else if (!onlyIfPresent)
                     {
-                        val = Apply((Func<TKey, TValue?, TValue?>)remapping, key, null);
+                        val = Apply(ref remapper, key, null);
                         if (val != null)
                         {
                             // A node already present means the callback inserted this key itself.
@@ -1729,7 +1758,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                     {
                         if (e.Hash == h && KeyEquals(e.Key, key))
                         {
-                            val = Apply((Func<TKey, TValue?, TValue?>)remapping, key, e.Value);
+                            val = Apply(ref remapper, key, e.Value);
                             if (val != null)
                             {
                                 Volatile.Write(ref e.Value, val);
@@ -1758,7 +1787,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                             }
                             if (!onlyIfPresent)
                             {
-                                val = Apply((Func<TKey, TValue?, TValue?>)remapping, key, null);
+                                val = Apply(ref remapper, key, null);
                                 if (val != null)
                                 {
                                     if (e.Next != null)

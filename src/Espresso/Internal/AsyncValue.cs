@@ -8,7 +8,7 @@ namespace Espresso.Internal;
 /// (Caffeine's <c>Async.isReady</c>); any other future is treated as in flight, so its entry is
 /// physically present in the map but logically absent to size/expiry.
 /// <para>
-/// A future that completes with <c>null</c> or fails is not kept: <c>HandleCompletion</c> removes it.
+/// A future that completes with <c>null</c> or fails is not kept: its completion removes it.
 /// Until it does, such a future is not ready, so it is never weighed, expired or evicted as a value.
 /// </para>
 /// </summary>

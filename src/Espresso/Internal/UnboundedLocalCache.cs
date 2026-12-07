@@ -21,6 +21,7 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
     private readonly IExecutor _executor;
     private readonly Ticker _ticker;
     private readonly ICacheLoader<K, V>? _loader;
+    private readonly Func<K, V?>? _load; // the loader's Load, bound once so a read allocates no delegate
     private readonly bool _hasLoadAll;
 
     // In-flight manual refreshes (RefreshRegistration<V>), keyed by the boxed key; created by the first
@@ -36,6 +37,7 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
         _executor = config.Executor;
         _ticker = config.StatsTicker; // used only to time loads
         _loader = loader;
+        _load = (loader == null) ? null : loader.Load;
         _hasLoadAll = loader != null && LocalLoadingCache.HasLoadAll(loader);
     }
 
@@ -68,7 +70,16 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
             _statsCounter.RecordHits(1);
             return current;
         }
+        return Load(key, mappingFunction);
+    }
 
+    /// <summary>
+    /// The miss path of <see cref="Get(K, Func{K, V})"/>, kept apart so that the closure it builds is
+    /// not allocated on a hit.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private V? Load(K key, Func<K, V?> mappingFunction)
+    {
         // Miss: compute under the bin lock so the function runs atomically, at most once. The miss is
         // recorded before loading and a throwing load is recorded as a failure.
         bool[] loaded = { false };
@@ -247,7 +258,7 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
     {
         ThrowIfKeyNull(key);
         RequireLoader();
-        return Get(key, k => _loader!.Load(k));
+        return Get(key, _load!);
     }
 
     public IReadOnlyDictionary<K, V> GetAll(IEnumerable<K> keys)
