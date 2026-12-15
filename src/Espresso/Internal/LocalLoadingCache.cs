@@ -51,20 +51,7 @@ internal static class LocalLoadingCache
         where K : notnull
         where V : class
     {
-        ArgumentNullException.ThrowIfNull(keys);
-        var unique = new List<K>();
-        var seen = new HashSet<K>();
-        foreach (K key in keys)
-        {
-            if (key is null)
-            {
-                throw new ArgumentNullException(nameof(key));
-            }
-            if (seen.Add(key))
-            {
-                unique.Add(key);
-            }
-        }
+        List<K> unique = Common.DeduplicateKeys(keys);
         return bulk
             ? BulkLoad(cache, loader, statsCounter, statsTicker, unique)
             : LoadSequentially(cache, statsCounter, unique);
@@ -221,10 +208,9 @@ internal static class LocalLoadingCache
     }
 
     /// <summary>A submitted manual refresh: loads the value, commits it, and settles the registration.</summary>
-    private sealed class RefreshOperation<K, V>(
-        IRefreshHost<K, V> host, ICacheLoader<K, V> loader, StatsCounter statsCounter, Ticker statsTicker,
-        ConcurrentHashMap<object, object> refreshes, K key, object keyReference,
-        RefreshRegistration<V> registration, V? oldValue)
+    private sealed class RefreshOperation<K, V>(IRefreshHost<K, V> host, ICacheLoader<K, V> loader,
+        StatsCounter statsCounter, Ticker statsTicker, ConcurrentHashMap<object, object> refreshes,
+        K key, object keyReference, RefreshRegistration<V> registration, V? oldValue)
         where K : notnull
         where V : class
     {

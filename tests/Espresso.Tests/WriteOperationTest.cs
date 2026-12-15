@@ -373,4 +373,153 @@ public class WriteOperationTest
 
         Assert.Equal(1, cache.Stats().LoadFailureCount);
     }
+
+    // --- ComputeIfAbsent hit racing Invalidate ---
+
+    private sealed class GatedReadExpiry : IExpiry<int, string>
+    {
+        private const long Hour = 3_600_000_000_000L;
+        public volatile bool Armed;
+        public readonly ManualResetEventSlim Entered = new();
+        public readonly ManualResetEventSlim Release = new();
+
+        public long ExpireAfterCreate(int key, string value, long currentTime) => Hour;
+        public long ExpireAfterUpdate(int key, string value, long currentTime, long currentDuration) => Hour;
+        public long ExpireAfterRead(int key, string value, long currentTime, long currentDuration)
+        {
+            if (Armed)
+            {
+                Armed = false;
+                Entered.Set();
+                Release.Wait(TimeSpan.FromSeconds(10));
+            }
+            return currentDuration;
+        }
+    }
+
+    [Fact]
+    public async Task Get_HitRacingInvalidate_NeverReturnsNullForNonNullLoader()
+    {
+        for (int i = 0; i < 200; i++)
+        {
+            var expiry = new GatedReadExpiry();
+            ICache<int, string> cache = Cache.NewBuilder<int, string>()
+                .ExpireAfter(expiry)
+                .Executor(DirectExecutor.Instance)
+                .Build();
+            cache.Put(1, "old");
+
+            expiry.Armed = true;
+            Task<string?> reader = DedicatedThread.Run(() => cache.Get(1, _ => "loaded"));
+            Assert.True(expiry.Entered.Wait(TimeSpan.FromSeconds(10)));
+
+            cache.Invalidate(1);
+            expiry.Release.Set();
+
+            string? result = await reader;
+            Assert.True(result is "old" or "loaded", $"iteration {i}: Get returned '{result ?? "null"}'");
+        }
+    }
+
+    // --- in-flight async Put timestamps ---
+
+    private sealed class InFlightSetup
+    {
+        private const long Second = 1_000_000_000L;
+        public long Now;
+        public required IAsyncCache<int, string> Async;
+        public required BoundedLocalCache<int, Task<string>> Store;
+        public void SetSeconds(double seconds) => Interlocked.Exchange(ref Now, (long)(seconds * Second));
+    }
+
+    private static InFlightSetup CreateInFlightSetup(Action<EspressoBuilder<int, string>> expiry)
+    {
+        InFlightSetup? setup = null;
+        var builder = Cache.NewBuilder<int, string>()
+            .Ticker(() => Interlocked.Read(ref setup!.Now))
+            .Executor(DirectExecutor.Instance)
+            .MaximumWeight(1_000)
+            .Weigher((_, v) => v.Length);
+        expiry(builder);
+        IAsyncCache<int, string> async = builder.BuildAsync();
+        var store = (BoundedLocalCache<int, Task<string>>)typeof(LocalAsyncCache<int, string>)
+            .GetField("Cache", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(async)!;
+        setup = new InFlightSetup { Async = async, Store = store };
+        return setup;
+    }
+
+    private static void AssertInFlightWeightsConsistent(InFlightSetup s)
+    {
+        s.Store.CleanUp();
+        var data = (ConcurrentHashMap<int, Node<int, Task<string>>>)typeof(BoundedLocalCache<int, Task<string>>)
+            .GetField("_data", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(s.Store)!;
+        long expected = 0;
+        foreach (int key in new[] { 1, 2, 3 })
+        {
+            Node<int, Task<string>>? node = data.GetOrDefault(key);
+            if (node?.Value is { IsCompletedSuccessfully: true } done)
+            {
+                expected += done.Result.Length;
+            }
+        }
+        long weightedSize = (long)typeof(BoundedLocalCache<int, Task<string>>)
+            .GetField("_weightedSize", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(s.Store)!;
+        Assert.Equal(expected, weightedSize);
+    }
+
+    [Fact]
+    public async Task InFlightPut_ExpireAfterAccess_LoadOutlivingTheExpiry_IsKeptOnCompletion()
+    {
+        InFlightSetup s = CreateInFlightSetup(b => b.ExpireAfterAccess(TimeSpan.FromSeconds(10)));
+        s.Async.Put(1, Task.FromResult("k"));
+        s.Async.Put(2, Task.FromResult("x"));
+        var load = new TaskCompletionSource<string>();
+
+        s.SetSeconds(1);
+        s.Async.Put(1, load.Task);
+        s.SetSeconds(5);
+        Assert.NotNull(s.Async.GetIfPresent(2));
+        s.SetSeconds(6);
+        s.Store.CleanUp();
+        s.SetSeconds(9);
+        Assert.Same(load.Task, s.Async.GetIfPresent(1));
+        s.SetSeconds(9.5);
+        s.Async.Put(3, Task.FromResult("y"));
+        s.SetSeconds(11.5);
+        s.Store.CleanUp();
+
+        s.SetSeconds(12);
+        load.SetResult("loaded");
+
+        Task<string?>? hit = s.Async.GetIfPresent(1);
+        Assert.NotNull(hit);
+        Assert.Equal("loaded", await hit!);
+        AssertInFlightWeightsConsistent(s);
+    }
+
+    [Fact]
+    public async Task InFlightPut_ExpireAfterWrite_LoadOutlivingTheExpiry_IsKeptOnCompletion()
+    {
+        InFlightSetup s = CreateInFlightSetup(b => b.ExpireAfterWrite(TimeSpan.FromSeconds(10)));
+        s.Async.Put(1, Task.FromResult("k"));
+        var load = new TaskCompletionSource<string>();
+
+        s.SetSeconds(1);
+        s.Async.Put(1, load.Task);
+        s.SetSeconds(2);
+        s.Async.Put(2, Task.FromResult("x"));
+        s.SetSeconds(6);
+        s.Store.CleanUp();
+        s.SetSeconds(9.5);
+        s.Async.Put(3, Task.FromResult("y"));
+        s.SetSeconds(11.5);
+        s.Store.CleanUp();
+
+        load.SetResult("loaded");
+
+        Task<string?>? hit = s.Async.GetIfPresent(1);
+        Assert.NotNull(hit);
+        Assert.Equal("loaded", await hit!);
+        AssertInFlightWeightsConsistent(s);
+    }
 }

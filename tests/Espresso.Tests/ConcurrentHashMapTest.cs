@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -927,12 +928,356 @@ public sealed class ConcurrentHashMapTest
         Assert.Null(map.GetOrDefault(1));
         Assert.Equal(0, map.Count);
     }
+
+    // --- dictionary API & tree-bin compute/replace paths ---
+
+    private static ConcurrentHashMap<int, string> Treeified()
+    {
+        var map = new ConcurrentHashMap<int, string>(64, 1, new CollidingComparer());
+        for (int i = 0; i < 20; i++)
+        {
+            map.Put(i, "v" + i);
+        }
+        return map;
+    }
+
+    [Fact]
+    public void TryGetValue_Present_ReturnsTrueAndValue()
+    {
+        var map = NewMap();
+        map.Put(1, "a");
+
+        bool found = map.TryGetValue(1, out string value);
+
+        Assert.True(found);
+        Assert.Equal("a", value);
+    }
+
+    [Fact]
+    public void TryGetValue_Absent_ReturnsFalse()
+    {
+        var map = NewMap();
+
+        bool found = map.TryGetValue(99, out string value);
+
+        Assert.False(found);
+        Assert.Null(value);
+    }
+
+    [Fact]
+    public void Merge_AbsentKey_InsertsValue()
+    {
+        var map = NewMap();
+
+        string? result = map.Merge(1, "a", (_, _) => "unused");
+
+        Assert.Equal("a", result);
+        Assert.Equal("a", map.GetOrDefault(1));
+    }
+
+    [Fact]
+    public void Merge_PresentKey_CombinesValues()
+    {
+        var map = NewMap();
+        map.Put(1, "a");
+
+        string? result = map.Merge(1, "b", (old, add) => old + add);
+
+        Assert.Equal("ab", result);
+        Assert.Equal("ab", map.GetOrDefault(1));
+    }
+
+    [Fact]
+    public void Merge_RemappingToNull_RemovesEntry()
+    {
+        var map = NewMap();
+        map.Put(1, "a");
+
+        string? result = map.Merge(1, "b", (_, _) => null);
+
+        Assert.Null(result);
+        Assert.Null(map.GetOrDefault(1));
+    }
+
+    [Fact]
+    public void TreeBin_GetAndContains_Work()
+    {
+        var map = Treeified();
+
+        Assert.Equal("v7", map.GetOrDefault(7));
+        Assert.True(map.ContainsKey(19));
+        Assert.Null(map.GetOrDefault(100));
+    }
+
+    [Fact]
+    public void TreeBin_Compute_ReplacesExistingValue()
+    {
+        var map = Treeified();
+
+        string? result = map.Compute(7, (_, old) => old + "!");
+
+        Assert.Equal("v7!", result);
+        Assert.Equal("v7!", map.GetOrDefault(7));
+    }
+
+    [Fact]
+    public void TreeBin_Compute_RemovesWhenNull()
+    {
+        var map = Treeified();
+
+        string? result = map.Compute(7, (_, _) => null);
+
+        Assert.Null(result);
+        Assert.Null(map.GetOrDefault(7));
+        Assert.Equal("v8", map.GetOrDefault(8));
+    }
+
+    [Fact]
+    public void TreeBin_ComputeIfAbsent_InsertsIntoTree()
+    {
+        var map = Treeified();
+
+        string? result = map.ComputeIfAbsent(999, k => "new" + k);
+
+        Assert.Equal("new999", result);
+        Assert.Equal("new999", map.GetOrDefault(999));
+    }
+
+    [Fact]
+    public void TreeBin_ComputeIfAbsent_PresentKey_DoesNotRecompute()
+    {
+        var map = Treeified();
+        int calls = 0;
+
+        string? result = map.ComputeIfAbsent(7, _ => { calls++; return "other"; });
+
+        Assert.Equal("v7", result);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public void TreeBin_ComputeIfPresent_UpdatesExisting()
+    {
+        var map = Treeified();
+
+        string? result = map.ComputeIfPresent(7, (_, old) => old + "*");
+
+        Assert.Equal("v7*", result);
+        Assert.Equal("v7*", map.GetOrDefault(7));
+    }
+
+    [Fact]
+    public void TreeBin_ComputeIfPresent_AbsentKey_NoOp()
+    {
+        var map = Treeified();
+
+        string? result = map.ComputeIfPresent(999, (_, old) => old + "*");
+
+        Assert.Null(result);
+        Assert.Null(map.GetOrDefault(999));
+    }
+
+    [Fact]
+    public void TreeBin_Remove_UnlinksFromTree()
+    {
+        var map = Treeified();
+
+        string? removed = map.Remove(7);
+
+        Assert.Equal("v7", removed);
+        Assert.Null(map.GetOrDefault(7));
+        Assert.Equal("v6", map.GetOrDefault(6));
+    }
+
+    [Fact]
+    public void TreeBin_ConditionalReplace_OnlyWhenValueMatches()
+    {
+        var map = Treeified();
+
+        Assert.False(map.Remove(7, "wrong"));
+        Assert.Equal("v7", map.GetOrDefault(7));
+
+        Assert.True(map.Remove(7, "v7"));
+        Assert.Null(map.GetOrDefault(7));
+    }
+
+    // --- culture-independent string tree ordering ---
+
+    [Theory]
+    [InlineData("en-US", "sv-SE")]
+    [InlineData("sv-SE", "en-US")]
+    public async Task StringTree_UsesOrdinalOrderingAcrossCultures(string writerCulture, string readerCulture)
+    {
+        (string first, string second) = FindHashCollision();
+        int bin = Spread(first.GetHashCode()) & 63;
+        var keys = new List<string> { first, second };
+        for (int i = 0; keys.Count < 30; i++)
+        {
+            string key = "filler" + i.ToString(CultureInfo.InvariantCulture);
+            if ((Spread(key.GetHashCode()) & 63) == bin)
+            {
+                keys.Add(key);
+            }
+        }
+
+        CultureInfo originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(writerCulture);
+            var map = new ConcurrentHashMap<string, string>(32);
+            foreach (string key in keys)
+            {
+                map.Put(key, key);
+            }
+
+            var table = (Array)typeof(ConcurrentHashMap<string, string>)
+                .GetField("_table", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(map)!;
+            Assert.Equal(64, table.Length);
+            Assert.Equal("TreeBin", table.GetValue(bin)!.GetType().Name);
+            Assert.Equal(first, map.GetOrDefault(first));
+            Assert.Equal(second, map.GetOrDefault(second));
+
+            await Task.Run(() =>
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(readerCulture);
+                foreach (string key in keys)
+                {
+                    Assert.Equal(key, map.GetOrDefault(key));
+                }
+
+                Assert.Equal(first, map.Put(first, "updated-first"));
+                Assert.Equal(second, map.Put(second, "updated-second"));
+                Assert.Equal(30, map.Count);
+            });
+
+            Assert.Equal("updated-first", map.GetOrDefault(first));
+            Assert.Equal("updated-second", map.GetOrDefault(second));
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
+
+    private static (string First, string Second) FindHashCollision()
+    {
+        var hashes = new Dictionary<int, string>(500_000);
+        for (int i = 0; i < 500_000; i++)
+        {
+            string key = "ä" + i.ToString("D6", CultureInfo.InvariantCulture);
+            hashes.TryAdd(key.GetHashCode(), key);
+        }
+        for (int i = 0; i < 500_000; i++)
+        {
+            string key = "z" + i.ToString("D6", CultureInfo.InvariantCulture);
+            if (hashes.TryGetValue(key.GetHashCode(), out string? first))
+            {
+                return (first, key);
+            }
+        }
+        throw new InvalidOperationException("No string hash collision found in the test key ranges.");
+    }
+
+    private static int Spread(int hash) => (hash ^ (hash >>> 16)) & int.MaxValue;
+
+    // --- struct remapper ---
+
+    private struct RecordingRemapper : ConcurrentHashMap<int, string>.IRemapper
+    {
+        public string? Result;
+        public string? Seen;
+        public int Calls;
+
+        public string? Remap(int key, string? current)
+        {
+            Calls++;
+            Seen = current;
+            return Result;
+        }
+    }
+
+    private struct RecursiveRemapper(ConcurrentHashMap<int, string> map) : ConcurrentHashMap<int, string>.IRemapper
+    {
+        public string? Remap(int key, string? current)
+        {
+            var inner = new RecordingRemapper { Result = "inner" };
+            return map.Compute(key, ref inner);
+        }
+    }
+
+    [Fact]
+    public void Compute_WithAStructRemapper_InsertsUpdatesAndRemoves_AndReturnsItsState()
+    {
+        var map = new ConcurrentHashMap<int, string>();
+
+        var insert = new RecordingRemapper { Result = "a" };
+        Assert.Equal("a", map.Compute(1, ref insert));
+        Assert.Equal(1, insert.Calls);
+        Assert.Null(insert.Seen);
+
+        var update = new RecordingRemapper { Result = "b" };
+        Assert.Equal("b", map.Compute(1, ref update));
+        Assert.Equal("a", update.Seen);
+        Assert.Equal("b", map.GetOrDefault(1));
+
+        var remove = new RecordingRemapper { Result = null };
+        Assert.Null(map.Compute(1, ref remove));
+        Assert.Equal("b", remove.Seen);
+        Assert.Equal(0, map.Count);
+
+        var absent = new RecordingRemapper { Result = null };
+        Assert.Null(map.Compute(2, ref absent));
+        Assert.Equal(1, absent.Calls);
+        Assert.Equal(0, map.Count);
+    }
+
+    [Fact]
+    public void Compute_WithAStructRemapper_RejectsARecursiveUpdate()
+    {
+        var map = new ConcurrentHashMap<int, string>();
+        var recursive = new RecursiveRemapper(map);
+
+        var error = Assert.Throws<InvalidOperationException>(() => map.Compute(1, ref recursive));
+
+        Assert.Equal("Recursive update", error.Message);
+        Assert.Equal(0, map.Count);
+    }
+
+    [Fact]
+    public void SyncGet_OnAMiss_DoesNotAllocateAClosureForTheComputation()
+    {
+        string[] values = new string[64];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = "v" + i;
+        }
+        var cache = Cache.NewBuilder<int, string>().MaximumSize(1_000).Executor(DirectExecutor.Instance).Build();
+        Func<int, string?> load = k => values[k & 63];
+        int next = 0;
+        const int Iterations = 20_000;
+        for (int i = 0; i < Iterations; i++)
+        {
+            cache.Get(next++, load);
+        }
+
+        long fewest = long.MaxValue;
+        for (int round = 0; round < 5; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < Iterations; i++)
+            {
+                cache.Get(next++, load);
+            }
+            fewest = Math.Min(fewest, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        Assert.InRange((double)fewest / Iterations, 0, 320);
+    }
 }
 
 internal static class ChmEnumerableExtensions
 {
-    public static IEnumerable<KeyValuePair<TKey, TValue>> AsEnumerable<TKey, TValue>(
-        this ConcurrentHashMap<TKey, TValue> map)
+    public static IEnumerable<KeyValuePair<TKey, TValue>> AsEnumerable<TKey, TValue>(this ConcurrentHashMap<TKey, TValue> map)
         where TKey : notnull
         where TValue : class
     {

@@ -3470,8 +3470,7 @@ public sealed class WindowClimberTest
    * Arms an audit at a quiet equilibrium and walks it to a confirmed park at the improved rate,
    * returning the climber parked below the position (the first interior audit explores down).
    */
-  private static WindowClimber ConfirmedAuditPark(
-      long windowMax, double baseRate, double walkedRate) {
+  private static WindowClimber ConfirmedAuditPark(long windowMax, double baseRate, double walkedRate) {
     var climber = MakeClimber();
     var density = (DensityClimber) climber.tier;
     for (int i = 0; i < (AuditWaitInitial + 2); i++) {
@@ -3507,8 +3506,7 @@ public sealed class WindowClimberTest
     AssertThat(WalkOf(density).isAudit).IsTrue();
   }
 
-  private static WindowClimber ProbingUp(
-      double stepSize, double baseHitRate, double baseProbationDensity) {
+  private static WindowClimber ProbingUp(double stepSize, double baseHitRate, double baseProbationDensity) {
     return Probing(/* down= */ false, stepSize, baseHitRate,
         /* baseWindow= */ 1024, baseProbationDensity);
   }
@@ -3517,8 +3515,7 @@ public sealed class WindowClimberTest
     return ProbingDown(stepSize, baseHitRate, /* baseProbationDensity= */ 0.0);
   }
 
-  private static WindowClimber ProbingDown(
-      double stepSize, double baseHitRate, double baseProbationDensity) {
+  private static WindowClimber ProbingDown(double stepSize, double baseHitRate, double baseProbationDensity) {
     return Probing(/* down= */ true, stepSize, baseHitRate,
         /* baseWindow= */ 7000, baseProbationDensity);
   }

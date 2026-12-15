@@ -1,5 +1,9 @@
 using System;
+using System.Diagnostics;
+using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
+using Espresso.Internal;
 using Xunit;
 
 namespace Espresso.Tests;
@@ -374,6 +378,265 @@ public sealed class RefreshAfterWriteTest : CacheTestBase
         ticker.Advance(TimeSpan.FromSeconds(61));
         cache.GetIfPresent(1);
 
-        Assert.NotNull(executor.Pending); // a new reload was scheduled -> registration was discarded
+        Assert.NotNull(executor.Pending);
+    }
+
+    // --- refresh cleanup isolation & discard failure handling ---
+
+    private sealed class HashSwitch
+    {
+        public volatile bool ThrowOnHash;
+    }
+
+    private sealed class FlakyKey(int id, HashSwitch @switch) : IEquatable<FlakyKey>
+    {
+        private readonly int _id = id;
+        public override int GetHashCode()
+            => @switch.ThrowOnHash ? throw new InvalidOperationException("hash boom") : _id;
+        public bool Equals(FlakyKey? other) => other != null && other._id == _id;
+        public override bool Equals(object? obj) => Equals(obj as FlakyKey);
+    }
+
+    private sealed class EscapeRecordingExecutor : IExecutor
+    {
+        public int Escaped;
+        public void Execute(Action command)
+        {
+            try { command(); }
+            catch { Interlocked.Increment(ref Escaped); }
+        }
+    }
+
+    private sealed class RejectingExecutor : IExecutor
+    {
+        public required HashSwitch Switch;
+        public volatile bool Reject;
+        public void Execute(Action command)
+        {
+            if (!Reject) { command(); return; }
+            Switch.ThrowOnHash = true;
+            throw new InvalidOperationException("rejected");
+        }
+    }
+
+    [Fact]
+    public void RefreshWorkItem_ContainsAFailingRegistrationRelease()
+    {
+        var clock = new FakeClock();
+        var hashes = new HashSwitch();
+        var executor = new EscapeRecordingExecutor();
+        var cache = Cache.NewBuilder<FlakyKey, string>()
+            .Ticker(clock.Read).Executor(executor).RecordStats()
+            .RefreshAfterWrite(TimeSpan.FromSeconds(1))
+            .Build(_ =>
+            {
+                hashes.ThrowOnHash = true;
+                return "reloaded";
+            });
+
+        cache.Put(new FlakyKey(1, hashes), "v");
+        clock.SetSeconds(2);
+        Assert.Equal("v", cache.GetIfPresent(new FlakyKey(1, hashes)));
+
+        Assert.Equal(0, executor.Escaped);
+        hashes.ThrowOnHash = false;
+        Assert.Equal(1, cache.Stats().LoadFailureCount);
+    }
+
+    [Fact]
+    public void RejectedRefresh_WithAFailingRegistrationRelease_DoesNotFailTheReader()
+    {
+        var clock = new FakeClock();
+        var hashes = new HashSwitch();
+        var executor = new RejectingExecutor { Switch = hashes };
+        var cache = Cache.NewBuilder<FlakyKey, string>()
+            .Ticker(clock.Read).Executor(executor)
+            .RefreshAfterWrite(TimeSpan.FromSeconds(1))
+            .Build(_ => "reloaded");
+
+        cache.Put(new FlakyKey(1, hashes), "v");
+        clock.SetSeconds(2);
+        executor.Reject = true;
+        Assert.Equal("v", cache.GetIfPresent(new FlakyKey(1, hashes)));
+        hashes.ThrowOnHash = false;
+    }
+
+    private sealed class EvictionHookKey(int id) : IEquatable<EvictionHookKey>
+    {
+        public static volatile int EvictorThread = -1;
+        public static readonly ManualResetEventSlim Parked = new();
+        public static readonly ManualResetEventSlim Resume = new();
+        private readonly int _id = id;
+
+        public override int GetHashCode()
+        {
+            if (Environment.CurrentManagedThreadId == EvictorThread && IsRefreshDiscardUnderEviction())
+            {
+                EvictorThread = -1;
+                Parked.Set();
+                if (!Resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }
+            return _id;
+        }
+
+        private static bool IsRefreshDiscardUnderEviction()
+        {
+            bool removing = false, evicting = false;
+            foreach (StackFrame frame in new StackTrace(false).GetFrames())
+            {
+                MethodBase? method = frame.GetMethod();
+                if (method == null) continue;
+                if (method.Name == "ReplaceNode" && method.DeclaringType?.Name.StartsWith("ConcurrentHashMap", StringComparison.Ordinal) == true)
+                    removing = true;
+                else if (method.Name == "EvictEntry")
+                    evicting = true;
+            }
+            return removing && evicting;
+        }
+
+        public bool Equals(EvictionHookKey? other) => other != null && other._id == _id;
+        public override bool Equals(object? obj) => Equals(obj as EvictionHookKey);
+    }
+
+    [Fact]
+    public async Task Eviction_DoesNotCancelARefreshOfAReinsertedEntry()
+    {
+        var clock = new FakeClock();
+        var cache = (BoundedLocalCache<EvictionHookKey, string>)Cache.NewBuilder<EvictionHookKey, string>()
+            .Ticker(clock.Read).Executor(new ManualExecutor())
+            .ExpireAfterWrite(TimeSpan.FromSeconds(10)).RefreshAfterWrite(TimeSpan.FromSeconds(1))
+            .Build(_ => "reloaded");
+
+        cache.Put(new EvictionHookKey(1), "old");
+        cache.CleanUp();
+        clock.SetSeconds(20);
+
+        Task evictor = DedicatedThread.Run(() =>
+        {
+            EvictionHookKey.EvictorThread = Environment.CurrentManagedThreadId;
+            cache.CleanUp();
+        });
+        Assert.True(EvictionHookKey.Parked.Wait(TimeSpan.FromSeconds(10)), "the eviction never reached the refresh discard");
+
+        Task successor = DedicatedThread.Run(() =>
+        {
+            cache.Put(new EvictionHookKey(1), "new");
+            clock.SetSeconds(25);
+            Assert.Equal("new", cache.GetIfPresent(new EvictionHookKey(1), recordStats: false));
+        });
+        await Task.WhenAny(successor, Task.Delay(300));
+
+        EvictionHookKey.Resume.Set();
+        await evictor;
+        await successor;
+
+        Assert.Equal("new", cache.GetIfPresentQuietly(new EvictionHookKey(1)));
+        Assert.Equal(1, Field<ConcurrentHashMap<object, object>>(cache, "_refreshes").Count);
+    }
+
+    private sealed class HashFault
+    {
+        private int _countdown;
+        public void FailOnHash(int n) => Volatile.Write(ref _countdown, n);
+
+        public void OnHash()
+        {
+            if (Volatile.Read(ref _countdown) > 0 && Interlocked.Decrement(ref _countdown) == 0)
+            {
+                throw new InvalidOperationException("hash boom");
+            }
+        }
+    }
+
+    private sealed class FaultyKey(int id, HashFault fault) : IEquatable<FaultyKey>
+    {
+        private readonly int _id = id;
+        public override int GetHashCode() { fault.OnHash(); return _id; }
+        public bool Equals(FaultyKey? other) => other != null && other._id == _id;
+        public override bool Equals(object? obj) => Equals(obj as FaultyKey);
+    }
+
+    private sealed class WriteDiscardSetup
+    {
+        public required FakeClock Clock;
+        public required HashFault Fault;
+        public required BoundedLocalCache<FaultyKey, string> Cache;
+        public FaultyKey Key => new(1, Fault);
+    }
+
+    private static WriteDiscardSetup CreateWriteDiscardSetup(Func<HashFault, Func<FaultyKey, string, int>>? weigher = null)
+    {
+        var clock = new FakeClock();
+        var fault = new HashFault();
+        var cache = (BoundedLocalCache<FaultyKey, string>)Cache.NewBuilder<FaultyKey, string>()
+            .Ticker(clock.Read).Executor(DirectExecutor.Instance)
+            .MaximumWeight(100).Weigher(weigher?.Invoke(fault) ?? ((_, v) => v.Length))
+            .ExpireAfterWrite(TimeSpan.FromSeconds(10)).RefreshAfterWrite(TimeSpan.FromMinutes(1))
+            .Build(_ => "loaded");
+        var setup = new WriteDiscardSetup { Clock = clock, Fault = fault, Cache = cache };
+        cache.Put(setup.Key, "a");
+        cache.CleanUp();
+        return setup;
+    }
+
+    private static void AssertDiscardWeights(WriteDiscardSetup s, long expected)
+    {
+        s.Cache.CleanUp();
+        Assert.Equal(expected, Field<long>(s.Cache, "_weightedSize"));
+        Assert.InRange(Field<long>(s.Cache, "_windowWeightedSize"), 0, expected);
+        Assert.InRange(Field<long>(s.Cache, "_mainProtectedWeightedSize"), 0, expected);
+    }
+
+    [Fact]
+    public void ExpiredCompute_FailingRefreshInvalidation_RetiresAtTheCreditedWeight()
+    {
+        WriteDiscardSetup s = CreateWriteDiscardSetup();
+        s.Clock.SetSeconds(20);
+
+        Assert.Throws<InvalidOperationException>(() => s.Cache.ComputeIfAbsent(s.Key, _ =>
+        {
+            s.Fault.FailOnHash(1);
+            return "bb";
+        }, recordStats: false));
+
+        Assert.Null(s.Cache.GetIfPresentQuietly(s.Key));
+        AssertDiscardWeights(s, 0);
+
+        s.Cache.Put(s.Key, "ccc");
+        AssertDiscardWeights(s, 3);
+    }
+
+    [Fact]
+    public void Put_FailingRefreshInvalidation_LeavesTheEntryUnchanged()
+    {
+        WriteDiscardSetup s = CreateWriteDiscardSetup(fault => (_, v) =>
+        {
+            if (v == "bb") fault.FailOnHash(1);
+            return v.Length;
+        });
+
+        Assert.Throws<InvalidOperationException>(() => s.Cache.Put(s.Key, "bb"));
+
+        Assert.Equal("a", s.Cache.GetIfPresentQuietly(s.Key));
+        AssertDiscardWeights(s, 1);
+        s.Cache.Remove(s.Key);
+        AssertDiscardWeights(s, 0);
+    }
+
+    [Fact]
+    public void Replace_FailingRefreshInvalidation_LeavesTheEntryUnchanged()
+    {
+        WriteDiscardSetup s = CreateWriteDiscardSetup(fault => (_, v) =>
+        {
+            if (v == "bb") fault.FailOnHash(2);
+            return v.Length;
+        });
+
+        Assert.Throws<InvalidOperationException>(() => s.Cache.Replace(s.Key, "a", "bb"));
+
+        Assert.Equal("a", s.Cache.GetIfPresentQuietly(s.Key));
+        AssertDiscardWeights(s, 1);
+        s.Cache.Remove(s.Key);
+        AssertDiscardWeights(s, 0);
     }
 }

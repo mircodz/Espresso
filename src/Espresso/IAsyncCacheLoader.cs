@@ -23,8 +23,7 @@ public interface IAsyncCacheLoader<K, V>
     /// Asynchronously computes or retrieves the values for <paramref name="keys"/>. The default
     /// implementation fans out to <see cref="AsyncLoad"/> per key.
     /// </summary>
-    async Task<IReadOnlyDictionary<K, V>> AsyncLoadAll(
-        IReadOnlyCollection<K> keys, CancellationToken cancellationToken)
+    async Task<IReadOnlyDictionary<K, V>> AsyncLoadAll(IReadOnlyCollection<K> keys, CancellationToken cancellationToken)
     {
         var result = new Dictionary<K, V>(keys.Count);
         foreach (K key in keys)

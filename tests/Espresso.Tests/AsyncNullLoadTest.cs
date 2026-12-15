@@ -33,8 +33,8 @@ public sealed class AsyncNullLoadTest
             return Load(key);
         }
 
-        public async Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken cancellationToken)
+        public async Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys,
+            CancellationToken cancellationToken)
         {
             if (LoadAll != null)
             {

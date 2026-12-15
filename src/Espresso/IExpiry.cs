@@ -75,9 +75,7 @@ internal sealed class FuncExpiry<K, V> : IExpiry<K, V>
     /// Creates an expiry with independent durations. A null <paramref name="afterUpdate"/> or
     /// <paramref name="afterRead"/> leaves the current duration unchanged for that event.
     /// </summary>
-    public FuncExpiry(
-        Func<K, V, TimeSpan> afterCreate,
-        Func<K, V, TimeSpan>? afterUpdate,
+    public FuncExpiry(Func<K, V, TimeSpan> afterCreate, Func<K, V, TimeSpan>? afterUpdate,
         Func<K, V, TimeSpan>? afterRead)
     {
         ArgumentNullException.ThrowIfNull(afterCreate);

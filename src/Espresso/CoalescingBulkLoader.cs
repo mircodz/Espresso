@@ -112,13 +112,9 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     /// schedules the <paramref name="maxDelay"/> flushes (default <see cref="Schedulers.System"/>);
     /// <see cref="Schedulers.Disabled"/> is not allowed.
     /// </param>
-    public CoalescingBulkLoader(
-        Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> bulkLoad,
-        int maxBatchSize,
-        TimeSpan maxDelay,
-        int maxConcurrentBatches = int.MaxValue,
-        IEqualityComparer<K>? comparer = null,
-        IScheduler? scheduler = null)
+    public CoalescingBulkLoader(Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> bulkLoad,
+        int maxBatchSize, TimeSpan maxDelay, int maxConcurrentBatches = int.MaxValue,
+        IEqualityComparer<K>? comparer = null, IScheduler? scheduler = null)
     {
         ArgumentNullException.ThrowIfNull(bulkLoad);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatchSize);
@@ -140,13 +136,9 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     /// Creates a loader that coalesces single-key loads into calls to <paramref name="bulkLoad"/>; see
     /// the primary constructor for the parameters.
     /// </summary>
-    public CoalescingBulkLoader(
-        Func<IReadOnlyCollection<K>, Task<IReadOnlyDictionary<K, V>>> bulkLoad,
-        int maxBatchSize,
-        TimeSpan maxDelay,
-        int maxConcurrentBatches = int.MaxValue,
-        IEqualityComparer<K>? comparer = null,
-        IScheduler? scheduler = null)
+    public CoalescingBulkLoader(Func<IReadOnlyCollection<K>, Task<IReadOnlyDictionary<K, V>>> bulkLoad,
+        int maxBatchSize, TimeSpan maxDelay, int maxConcurrentBatches = int.MaxValue,
+        IEqualityComparer<K>? comparer = null, IScheduler? scheduler = null)
         : this(Adapt(bulkLoad), maxBatchSize, maxDelay, maxConcurrentBatches, comparer, scheduler)
     {
     }
@@ -156,26 +148,20 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     /// <paramref name="loader"/>'s <see cref="IAsyncCacheLoader{K,V}.AsyncLoadAll"/> (which should be a
     /// true bulk implementation); see the primary constructor for the other parameters.
     /// </summary>
-    public CoalescingBulkLoader(
-        IAsyncCacheLoader<K, V> loader,
-        int maxBatchSize,
-        TimeSpan maxDelay,
-        int maxConcurrentBatches = int.MaxValue,
-        IEqualityComparer<K>? comparer = null,
+    public CoalescingBulkLoader(IAsyncCacheLoader<K, V> loader, int maxBatchSize, TimeSpan maxDelay,
+        int maxConcurrentBatches = int.MaxValue, IEqualityComparer<K>? comparer = null,
         IScheduler? scheduler = null)
         : this(Adapt(loader), maxBatchSize, maxDelay, maxConcurrentBatches, comparer, scheduler)
     {
     }
 
-    private static Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> Adapt(
-        Func<IReadOnlyCollection<K>, Task<IReadOnlyDictionary<K, V>>> bulkLoad)
+    private static Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> Adapt(Func<IReadOnlyCollection<K>, Task<IReadOnlyDictionary<K, V>>> bulkLoad)
     {
         ArgumentNullException.ThrowIfNull(bulkLoad);
         return (keys, _) => bulkLoad(keys);
     }
 
-    private static Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> Adapt(
-        IAsyncCacheLoader<K, V> loader)
+    private static Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> Adapt(IAsyncCacheLoader<K, V> loader)
     {
         ArgumentNullException.ThrowIfNull(loader);
         return loader.AsyncLoadAll;
@@ -279,8 +265,7 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     /// fails. An empty key collection completes with an empty result without calling the bulk function.
     /// </summary>
     /// <exception cref="ObjectDisposedException">the loader has been disposed.</exception>
-    public Task<IReadOnlyDictionary<K, V>> AsyncLoadAll(
-        IReadOnlyCollection<K> keys, CancellationToken cancellationToken)
+    public Task<IReadOnlyDictionary<K, V>> AsyncLoadAll(IReadOnlyCollection<K> keys, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(keys);
         if (cancellationToken.IsCancellationRequested)
@@ -288,6 +273,10 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
             return Task.FromCanceled<IReadOnlyDictionary<K, V>>(cancellationToken);
         }
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (keys.Count == 0)
+        {
+            return Task.FromResult<IReadOnlyDictionary<K, V>>(new Dictionary<K, V>(_comparer));
+        }
 
         var chunks = new List<ChunkJob>();
         var seen = new HashSet<K>(keys.Count, _comparer);
@@ -520,6 +509,19 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
     private static Exception NullTaskError()
         => new InvalidOperationException("The bulk load function returned a null task");
 
+    private static CancellationToken ExtractCancellationToken(Task task)
+    {
+        try
+        {
+            task.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException e)
+        {
+            return e.CancellationToken;
+        }
+        return default;
+    }
+
     private static Exception NullResultError()
         => new InvalidOperationException("The bulk load function returned a null dictionary");
 
@@ -607,7 +609,7 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
             Volatile.Write(ref _timer, timer);
             if (Closed)
             {
-                timer.Cancel(); // closed while arming; firing would be a no-op anyway
+                timer.Cancel();
             }
         }
 
@@ -692,16 +694,7 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
                 }
                 else if (task.IsCanceled)
                 {
-                    CancellationToken token = default;
-                    try
-                    {
-                        task.GetAwaiter().GetResult();
-                    }
-                    catch (OperationCanceledException e)
-                    {
-                        token = e.CancellationToken;
-                    }
-                    Cancel(token);
+                    Cancel(ExtractCancellationToken(task));
                 }
                 else if (task.Result is not { } result)
                 {
@@ -879,14 +872,7 @@ public sealed class CoalescingBulkLoader<K, V> : IAsyncCacheLoader<K, V>, IDispo
                     }
                     else if (t.IsCanceled)
                     {
-                        try
-                        {
-                            t.GetAwaiter().GetResult();
-                        }
-                        catch (OperationCanceledException e)
-                        {
-                            job._result.TrySetCanceled(e.CancellationToken);
-                        }
+                        job._result.TrySetCanceled(ExtractCancellationToken(t));
                     }
                     else if (t.Result is { } result)
                     {

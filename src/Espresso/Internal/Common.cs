@@ -1,14 +1,108 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Espresso.Internal;
 
 /// <summary>
-/// Internal numeric/argument helpers used across the cache internals.
+/// Internal numeric, validation, and notification helpers used across the cache internals.
 /// </summary>
 internal static class Common
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ThrowIfKeyNull<K>(K key, [CallerArgumentExpression(nameof(key))] string? param = null)
+    {
+        if (default(K) is null && key is null)
+        {
+            throw new ArgumentNullException(param);
+        }
+    }
+
+    internal static List<K> DeduplicateKeys<K>(IEnumerable<K> keys)
+        where K : notnull
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        int capacity = keys is ICollection<K> c ? c.Count : 0;
+        var unique = new List<K>(capacity);
+        var seen = new HashSet<K>(capacity);
+        foreach (K key in keys)
+        {
+            ThrowIfKeyNull(key);
+            if (seen.Add(key))
+            {
+                unique.Add(key);
+            }
+        }
+        return unique;
+    }
+
+    internal static void RequireLoader(object? loader)
+    {
+        if (loader == null)
+        {
+            throw new InvalidOperationException("this cache was built without a loader");
+        }
+    }
+
+    internal static ConcurrentHashMap<object, object> GetOrCreateRefreshes(ref ConcurrentHashMap<object, object>? field)
+    {
+        ConcurrentHashMap<object, object>? refreshes = Volatile.Read(ref field);
+        if (refreshes == null)
+        {
+            var created = new ConcurrentHashMap<object, object>();
+            refreshes = Interlocked.CompareExchange(ref field, created, null) ?? created;
+        }
+        return refreshes;
+    }
+
+    internal static void NotifyRemoval<K, V>(IRemovalListener<K, V>? listener, IExecutor executor,
+        K? key, V? value, RemovalCause cause)
+        where K : notnull
+        where V : class
+    {
+        if (listener == null)
+        {
+            return;
+        }
+        if (ReferenceEquals(executor, ThreadPoolExecutor.Instance))
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static s =>
+                {
+                    try { s.listener.OnRemoval(s.key, s.value, s.cause); }
+                    catch { /* a misbehaving listener must not disrupt the cache */ }
+                },
+                (listener, key, value, cause),
+                preferLocal: false);
+            return;
+        }
+
+        // Kept in a separate method so the display class is not allocated on the fast path above.
+        NotifyRemovalViaExecutor(listener, executor, key, value, cause);
+    }
+
+    private static void NotifyRemovalViaExecutor<K, V>(IRemovalListener<K, V> listener, IExecutor executor,
+        K? key, V? value, RemovalCause cause)
+        where K : notnull
+        where V : class
+    {
+        void Run()
+        {
+            try { listener.OnRemoval(key, value, cause); }
+            catch { /* a misbehaving listener must not disrupt the cache */ }
+        }
+        try
+        {
+            executor.Execute(Run);
+        }
+        catch
+        {
+            Run();
+        }
+    }
+
     internal static long SaturatedToNanos(TimeSpan duration)
     {
         long ticks = duration.Ticks;

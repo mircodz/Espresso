@@ -110,7 +110,7 @@ internal sealed class BoundedBuffer<E> where E : class
                             result = BufferResult.Success;
                             break;
                         }
-                        continue; // slot is now non-empty
+                        continue;
                     }
                     collide = false;
                 }

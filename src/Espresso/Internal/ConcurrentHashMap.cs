@@ -902,10 +902,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
     /// bound on that estimate; since locking is per-bin it only nudges the initial size and imposes no
     /// fixed cap on concurrent writers.
     /// </summary>
-    public ConcurrentHashMap(
-        int initialCapacity,
-        int concurrencyLevel = 1,
-        IEqualityComparer<TKey>? comparer = null)
+    public ConcurrentHashMap(int initialCapacity, int concurrencyLevel = 1, IEqualityComparer<TKey>? comparer = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(initialCapacity);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrencyLevel);
@@ -968,7 +965,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
             int sc = Volatile.Read(ref _sizeCtl);
             if (sc >= 0)
             {
-                break; // resize finished
+                break;
             }
             // Stop helping if the stamp no longer matches this generation, the resizer count is
             // saturated/drained, or all bins have been claimed.
@@ -1109,7 +1106,7 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                     AddCount(1, 0);
                     return null;
                 }
-                continue; // lost the empty-bin race, retry
+                continue;
             }
             if (f is ForwardingNode fwd)
             {
@@ -1532,7 +1529,8 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
         Node?[] tab = _table;
         while (true)
         {
-            Node? f = TabAt(tab, (tab.Length - 1) & h);
+            int i = (tab.Length - 1) & h;
+            Node? f = TabAt(tab, i);
             if (f == null)
             {
                 return null;
@@ -1543,7 +1541,6 @@ internal sealed class ConcurrentHashMap<TKey, TValue>
                 continue;
             }
 
-            int i = (tab.Length - 1) & h;
             TValue? val = null;
             int delta = 0;
             bool untreeify = false;
