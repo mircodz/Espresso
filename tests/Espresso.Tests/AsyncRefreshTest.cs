@@ -47,8 +47,8 @@ public sealed class AsyncRefreshTest
 
     private sealed record Removal(int Key, string? Value, RemovalCause Cause);
 
-    private static IAsyncLoadingCache<int, string> Build(
-        Loader loader, Clock clock, ConcurrentQueue<Removal>? removals = null, TimeSpan? expireAfterWrite = null)
+    private static IAsyncLoadingCache<int, string> Build(Loader loader, Clock clock,
+        ConcurrentQueue<Removal>? removals = null, TimeSpan? expireAfterWrite = null)
     {
         var builder = Cache.NewBuilder<int, string>()
             .RefreshAfterWrite(TimeSpan.FromMinutes(1))

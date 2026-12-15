@@ -1,3 +1,7 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Espresso.Stats;
 using Xunit;
 
@@ -96,5 +100,130 @@ public sealed class StatsTest
         Assert.True(RemovalCause.Collected.WasEvicted());
         Assert.True(RemovalCause.Expired.WasEvicted());
         Assert.True(RemovalCause.Size.WasEvicted());
+    }
+
+    // --- load time measurement ---
+
+    private static string SlowLoad(int key)
+    {
+        Thread.Sleep(30);
+        return "v" + key;
+    }
+
+    [Fact]
+    public void Unbounded_RecordStatsWithoutTimingFeature_RecordsLoadTime()
+    {
+        ICache<int, string> cache = Cache.NewBuilder<int, string>().RecordStats().Build();
+        cache.Get(1, SlowLoad);
+        Assert.True(cache.Stats().TotalLoadTime > 0);
+    }
+
+    [Fact]
+    public async Task UnboundedLoading_Refresh_RecordsLoadTime()
+    {
+        ILoadingCache<int, string> cache = Cache.NewBuilder<int, string>().RecordStats().Build(SlowLoad);
+        await cache.Refresh(1);
+        Assert.True(cache.Stats().TotalLoadTime > 0);
+    }
+
+    [Fact]
+    public void Bounded_RecordStatsWithoutTimingFeature_RecordsLoadTime()
+    {
+        ICache<int, string> cache = Cache.NewBuilder<int, string>()
+            .MaximumSize(100).Executor(DirectExecutor.Instance).RecordStats().Build();
+        cache.Get(1, SlowLoad);
+        Assert.True(cache.Stats().TotalLoadTime > 0);
+    }
+
+    [Fact]
+    public async Task BoundedLoading_Refresh_RecordsLoadTime()
+    {
+        ILoadingCache<int, string> cache = Cache.NewBuilder<int, string>()
+            .MaximumSize(100).Executor(DirectExecutor.Instance).RecordStats().Build(SlowLoad);
+        await cache.Refresh(1);
+        Assert.True(cache.Stats().TotalLoadTime > 0);
+    }
+
+    [Fact]
+    public async Task Async_RecordStatsWithoutTimingFeature_RecordsLoadTime()
+    {
+        IAsyncLoadingCache<int, string> cache = Cache.NewBuilder<int, string>()
+            .Executor(DirectExecutor.Instance).RecordStats()
+            .BuildAsync(async k =>
+            {
+                await Task.Delay(30);
+                return (string?)("v" + k);
+            });
+        Assert.Equal("v1", await cache.Get(1));
+        for (int i = 0; i < 100 && cache.Stats().LoadCount == 0; i++)
+        {
+            await Task.Delay(10);
+        }
+        Assert.True(cache.Stats().TotalLoadTime > 0);
+    }
+
+    [Fact]
+    public void ExplicitTicker_IsUsedForLoadTime()
+    {
+        long now = 0;
+        ICache<int, string> cache = Cache.NewBuilder<int, string>()
+            .MaximumSize(100).Executor(DirectExecutor.Instance).RecordStats()
+            .Ticker(() => now)
+            .Build();
+        cache.Get(1, k =>
+        {
+            now += 5_000;
+            return "v";
+        });
+        Assert.Equal(5_000, cache.Stats().TotalLoadTime);
+    }
+
+    // --- striped hit/miss counters ---
+
+    private const int StripedPerThread = 100_000;
+    private static readonly TimeSpan StripedTimeout = TimeSpan.FromSeconds(60);
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(64)]
+    public async Task StripedCounter_ConcurrentIncrements_AreAllCounted(int threads)
+    {
+        var counter = new StripedCounter();
+
+        await Task.WhenAll(Enumerable.Range(0, threads)
+            .Select(_ => DedicatedThread.Run(() =>
+            {
+                for (int i = 0; i < StripedPerThread; i++)
+                {
+                    counter.Add(1);
+                }
+            }))
+            .ToArray()).WaitAsync(StripedTimeout);
+
+        Assert.Equal((long)threads * StripedPerThread, counter.Sum());
+    }
+
+    [Fact]
+    public async Task StripedCounter_ConcurrentReads_CountEveryHitAndMiss()
+    {
+        const int threads = 8;
+        var cache = Cache.NewBuilder<int, string>().MaximumSize(100).RecordStats().Build();
+        cache.Put(1, "v");
+
+        await Task.WhenAll(Enumerable.Range(0, threads)
+            .Select(_ => DedicatedThread.Run(() =>
+            {
+                for (int i = 0; i < StripedPerThread; i++)
+                {
+                    cache.GetIfPresent(1);
+                    cache.GetIfPresent(2);
+                }
+            }))
+            .ToArray()).WaitAsync(StripedTimeout);
+
+        CacheStats stats = cache.Stats();
+        Assert.Equal((long)threads * StripedPerThread, stats.HitCount);
+        Assert.Equal((long)threads * StripedPerThread, stats.MissCount);
     }
 }

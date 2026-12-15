@@ -48,8 +48,7 @@ public interface IAsyncCache<K, V> : IDisposable
     /// The result never contains a <c>null</c> value: a key whose future completes with <c>null</c>, or
     /// that the computation omits, is left out and not cached.
     /// </summary>
-    Task<IReadOnlyDictionary<K, V>> GetAll(
-        IEnumerable<K> keys,
+    Task<IReadOnlyDictionary<K, V>> GetAll(IEnumerable<K> keys,
         Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> mappingFunction);
 
     /// <summary>

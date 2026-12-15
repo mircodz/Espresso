@@ -110,9 +110,8 @@ public sealed class CoalescingBulkLoaderTest
         public void Advance(TimeSpan by) => Interlocked.Add(ref _nanos, by.Ticks * 100L);
     }
 
-    private static CoalescingBulkLoader<int, string> NewLoader(
-        Bulk bulk, IScheduler? scheduler, int maxBatchSize = 100, TimeSpan? maxDelay = null,
-        int maxConcurrentBatches = int.MaxValue)
+    private static CoalescingBulkLoader<int, string> NewLoader(Bulk bulk, IScheduler? scheduler,
+        int maxBatchSize = 100, TimeSpan? maxDelay = null, int maxConcurrentBatches = int.MaxValue)
         => new(bulk.Load, maxBatchSize, maxDelay ?? Long, maxConcurrentBatches, scheduler: scheduler);
 
     private static Task<string?> Load(CoalescingBulkLoader<int, string> loader, int key,
@@ -775,8 +774,8 @@ public sealed class CoalescingBulkLoaderTest
         public Task<string?> AsyncLoad(int key, CancellationToken cancellationToken)
             => throw new InvalidOperationException("single-key load");
 
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken cancellationToken)
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys,
+            CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref BulkCalls);
             return Task.FromResult(Bulk.Values(keys));

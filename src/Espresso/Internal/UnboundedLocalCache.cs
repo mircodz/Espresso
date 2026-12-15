@@ -80,13 +80,11 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
     [MethodImpl(MethodImplOptions.NoInlining)]
     private V? Load(K key, Func<K, V?> mappingFunction)
     {
-        // Miss: compute under the bin lock so the function runs atomically, at most once. The miss is
-        // recorded before loading and a throwing load is recorded as a failure.
-        bool[] loaded = { false };
+        bool loaded = false;
         long startTime = 0;
         V? result = _data.ComputeIfAbsent(key, k =>
         {
-            loaded[0] = true;
+            loaded = true;
             _statsCounter.RecordMisses(1);
             startTime = _ticker.Read();
             V? computed;
@@ -103,7 +101,7 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
             return computed;
         });
 
-        if (loaded[0])
+        if (loaded)
         {
             long elapsed = _ticker.Read() - startTime;
             if (result != null)
@@ -125,18 +123,7 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
 
     public IReadOnlyDictionary<K, V> GetAllPresent(IEnumerable<K> keys)
     {
-        ArgumentNullException.ThrowIfNull(keys);
-        // Validate and de-duplicate first: the statistics count each distinct key once.
-        var unique = new List<K>();
-        var seen = new HashSet<K>();
-        foreach (K key in keys)
-        {
-            ThrowIfKeyNull(key);
-            if (seen.Add(key))
-            {
-                unique.Add(key);
-            }
-        }
+        List<K> unique = Common.DeduplicateKeys(keys);
         var result = new Dictionary<K, V>(unique.Count);
         foreach (K key in unique)
         {
@@ -277,15 +264,7 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
     // ----- manual refresh (IRefreshHost) -----
 
     ConcurrentHashMap<object, object> IRefreshHost<K, V>.Refreshes()
-    {
-        ConcurrentHashMap<object, object>? refreshes = Volatile.Read(ref _refreshes);
-        if (refreshes == null)
-        {
-            Interlocked.CompareExchange(ref _refreshes, new ConcurrentHashMap<object, object>(), null);
-            refreshes = Volatile.Read(ref _refreshes)!;
-        }
-        return refreshes;
-    }
+        => Common.GetOrCreateRefreshes(ref _refreshes);
 
     /// <summary>An unbounded cache neither expires nor collects entries.</summary>
     bool IRefreshHost<K, V>.IsPendingEviction(K key) => false;
@@ -301,8 +280,8 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
     /// (a null reload removes the entry) if the refresh still owns its registration and the key still
     /// maps to the value the refresh read; otherwise keeps the mapping and reports the discarded reload.
     /// </summary>
-    void IRefreshHost<K, V>.CommitManualRefresh(
-        K key, object keyReference, RefreshRegistration<V> registration, V? oldValue, V? newValue)
+    void IRefreshHost<K, V>.CommitManualRefresh(K key, object keyReference, RefreshRegistration<V> registration,
+        V? oldValue, V? newValue)
     {
         ConcurrentHashMap<object, object> refreshes = Volatile.Read(ref _refreshes)!;
         V? replaced = null;
@@ -337,20 +316,9 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ThrowIfKeyNull(K key, [CallerArgumentExpression(nameof(key))] string? param = null)
-    {
-        if (default(K) is null && key is null)
-        {
-            throw new ArgumentNullException(param);
-        }
-    }
+        => Common.ThrowIfKeyNull(key, param);
 
-    private void RequireLoader()
-    {
-        if (_loader == null)
-        {
-            throw new InvalidOperationException("this cache was built without a loader");
-        }
-    }
+    private void RequireLoader() => Common.RequireLoader(_loader);
 
     private IEnumerable<KeyValuePair<K, V>> Snapshot()
     {
@@ -364,29 +332,5 @@ internal sealed class UnboundedLocalCache<K, V> : ILoadingCache<K, V>, IRefreshH
     }
 
     private void NotifyRemoval(K? key, V? value, RemovalCause cause)
-    {
-        IRemovalListener<K, V>? listener = _removalListener;
-        if (listener == null)
-        {
-            return;
-        }
-        NotifyRemovalViaExecutor(listener, key, value, cause);
-    }
-
-    private void NotifyRemovalViaExecutor(IRemovalListener<K, V> listener, K? key, V? value, RemovalCause cause)
-    {
-        void Run()
-        {
-            try { listener.OnRemoval(key, value, cause); }
-            catch { /* a misbehaving listener must not disrupt the cache */ }
-        }
-        try
-        {
-            _executor.Execute(Run);
-        }
-        catch
-        {
-            Run(); // executor rejected the task; run inline so the notification is not lost
-        }
-    }
+        => Common.NotifyRemoval(_removalListener, _executor, key, value, cause);
 }

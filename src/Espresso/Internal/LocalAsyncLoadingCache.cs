@@ -35,7 +35,7 @@ internal sealed class LocalAsyncLoadingCache<K, V> : LocalAsyncCache<K, V>, IAsy
             V? current = AsyncValue.GetIfReady(oldFuture);
             if (current == null)
             {
-                return null; // the current future is not ready, so it is not eligible for refresh
+                return null;
             }
             Task<V?> reload = _loader.AsyncReload(key, current, CancellationToken.None)
                 ?? throw new InvalidOperationException("The loader returned a null reload task");
@@ -58,7 +58,7 @@ internal sealed class LocalAsyncLoadingCache<K, V> : LocalAsyncCache<K, V>, IAsy
     }
 
     public Task<V?> Get(K key)
-        => GetInternal(key, _load, recordStats: true);
+        => GetInternal(key, _load);
 
     public Task<IReadOnlyDictionary<K, V>> GetAll(IEnumerable<K> keys)
         => GetAllInternal(keys, _loadAll);

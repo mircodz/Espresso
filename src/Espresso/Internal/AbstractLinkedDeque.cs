@@ -67,7 +67,11 @@ internal abstract class AbstractLinkedDeque<E> : ILinkedDeque<E> where E : class
     public abstract void SetPrevious(E e, E? prev);
     public abstract E? GetNext(E e);
     public abstract void SetNext(E e, E? next);
-    public abstract bool Contains(E e);
+    /// <summary>An element is present iff it is linked or is the head.</summary>
+    public bool Contains(E e)
+        => GetPrevious(e) != null
+           || GetNext(e) != null
+           || ReferenceEquals(e, First);
 
     private void LinkFirst(E e)
     {
@@ -256,7 +260,15 @@ internal abstract class AbstractLinkedDeque<E> : ILinkedDeque<E> where E : class
 
     public E? PollLast() => IsEmpty ? null : UnlinkLast();
 
-    public abstract bool Remove(E e);
+    public bool Remove(E e)
+    {
+        if (Contains(e))
+        {
+            Unlink(e);
+            return true;
+        }
+        return false;
+    }
 
     public IEnumerator<E> GetEnumerator() => new LinkedEnumerator(this, First, ascending: true);
 

@@ -66,12 +66,7 @@ internal sealed class BoundedLocalCache<K, V>
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ThrowIfKeyNull(K key, [CallerArgumentExpression(nameof(key))] string? param = null)
-    {
-        if (default(K) is null && key is null)
-        {
-            throw new ArgumentNullException(param);
-        }
-    }
+        => Common.ThrowIfKeyNull(key, param);
 
     /// <summary>Weighs an entry and validates the weigher's contract (weight must be non-negative).</summary>
     private int WeighEntry(K key, V value)
@@ -436,8 +431,8 @@ internal sealed class BoundedLocalCache<K, V>
     /// Commits a settled async reload and releases its registration. Returns the value now mapped, or
     /// null if the reload failed or the entry is gone.
     /// </summary>
-    private V? CompleteAsyncRefresh(
-        Task<V?> reload, K key, V oldValue, object keyRef, RefreshRegistration<V> token, long writeTime, long start)
+    private V? CompleteAsyncRefresh(Task<V?> reload, K key, V oldValue, object keyRef,
+        RefreshRegistration<V> token, long writeTime, long start)
     {
         try
         {
@@ -502,8 +497,8 @@ internal sealed class BoundedLocalCache<K, V>
     /// manual refresh that joined this one observes. The value the commit left mapped is published for
     /// the submitting reader.
     /// </summary>
-    private sealed class RefreshSyncTask(
-        BoundedLocalCache<K, V> cache, K key, V oldValue, object keyRef, RefreshRegistration<V> token, long writeTime)
+    private sealed class RefreshSyncTask(BoundedLocalCache<K, V> cache, K key, V oldValue, object keyRef,
+        RefreshRegistration<V> token, long writeTime)
     {
         private V? _result;
         private volatile bool _completed;
@@ -581,8 +576,8 @@ internal sealed class BoundedLocalCache<K, V>
     /// registration. Returns the value left mapped: the reloaded value, the value of a concurrent write
     /// that superseded the reload, or null if the entry is gone or a callback threw.
     /// </summary>
-    private V? CommitRefresh(
-        K key, V oldValue, object keyRef, RefreshRegistration<V> token, long writeTime, V? newValue, long loadTime)
+    private V? CommitRefresh(K key, V oldValue, object keyRef, RefreshRegistration<V> token, long writeTime,
+        V? newValue, long loadTime)
     {
         Node<K, V>? updated = null;
         Node<K, V>? removed = null;
@@ -2510,9 +2505,9 @@ internal sealed class BoundedLocalCache<K, V>
     }
 
     /// <summary>The state of <see cref="DoComputeIfAbsent"/>'s mapping, passed by reference.</summary>
-    private struct AbsentComputation(
-        BoundedLocalCache<K, V> cache, K key, Func<K, V?>? mappingFunction, IInsertionCallback<V>? insertion,
-        bool recordStats, bool recordLoad, long now) : ConcurrentHashMap<K, Node<K, V>>.IRemapper
+    private struct AbsentComputation(BoundedLocalCache<K, V> cache, K key, Func<K, V?>? mappingFunction,
+        IInsertionCallback<V>? insertion, bool recordStats, bool recordLoad, long now)
+        : ConcurrentHashMap<K, Node<K, V>>.IRemapper
     {
         public readonly K Key = key;
         public readonly Func<K, V?>? MappingFunction = mappingFunction;
@@ -2539,8 +2534,8 @@ internal sealed class BoundedLocalCache<K, V>
     /// recomputation retires the node and enqueues its removal. The expired value is reported as an
     /// eviction either way.
     /// </summary>
-    private V? DoComputeIfAbsent(
-        K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad, long now, IInsertionCallback<V>? insertion)
+    private V? DoComputeIfAbsent(K key, Func<K, V?>? mappingFunction, bool recordStats, bool recordLoad,
+        long now, IInsertionCallback<V>? insertion)
     {
         var c = new AbsentComputation(this, key, mappingFunction, insertion, recordStats, recordLoad, now);
         Node<K, V>? node = _data.Compute(key, ref c);
@@ -3004,48 +2999,7 @@ internal sealed class BoundedLocalCache<K, V>
     }
 
     private void NotifyRemoval(K? key, V? value, RemovalCause cause)
-    {
-        IRemovalListener<K, V>? listener = _removalListener;
-        if (listener == null)
-        {
-            return;
-        }
-        // Default executor: dispatch via a state-passing work item so no capturing closure is allocated
-        // per eviction/replacement.
-        if (ReferenceEquals(_executor, ThreadPoolExecutor.Instance))
-        {
-            ThreadPool.UnsafeQueueUserWorkItem(
-                static s =>
-                {
-                    try { s.listener.OnRemoval(s.key, s.value, s.cause); }
-                    catch { /* a misbehaving listener must not disrupt the cache */ }
-                },
-                (listener, key, value, cause),
-                preferLocal: false);
-            return;
-        }
-
-        // Custom executor: the closure lives in a separate method so it is not allocated on entry to the
-        // hot NotifyRemoval body (a captured local would hoist the display class ahead of the guards above).
-        NotifyRemovalViaExecutor(listener, key, value, cause);
-    }
-
-    private void NotifyRemovalViaExecutor(IRemovalListener<K, V> listener, K? key, V? value, RemovalCause cause)
-    {
-        void Run()
-        {
-            try { listener.OnRemoval(key, value, cause); }
-            catch { /* a misbehaving listener must not disrupt the cache */ }
-        }
-        try
-        {
-            _executor.Execute(Run);
-        }
-        catch
-        {
-            Run(); // executor rejected the task; run inline so the notification is not lost
-        }
-    }
+        => Common.NotifyRemoval(_removalListener, _executor, key, value, cause);
 
     /// <summary>
     /// Clears any in-flight refresh registration for the key. Called on every mutation so a
@@ -3129,15 +3083,7 @@ internal sealed class BoundedLocalCache<K, V>
     // ===== manual refresh (IRefreshHost) =====
 
     ConcurrentHashMap<object, object> IRefreshHost<K, V>.Refreshes()
-    {
-        ConcurrentHashMap<object, object>? refreshes = Volatile.Read(ref _refreshes);
-        if (refreshes == null)
-        {
-            Interlocked.CompareExchange(ref _refreshes, new ConcurrentHashMap<object, object>(), null);
-            refreshes = Volatile.Read(ref _refreshes)!;
-        }
-        return refreshes;
-    }
+        => Common.GetOrCreateRefreshes(ref _refreshes);
 
     bool IRefreshHost<K, V>.IsPendingEviction(K key)
     {
@@ -3195,8 +3141,8 @@ internal sealed class BoundedLocalCache<K, V>
     /// discarded. User callbacks run before the entry is mutated; if one throws for a live entry it is
     /// left unchanged, while an evicted entry is still removed, and the failure is rethrown.
     /// </summary>
-    void IRefreshHost<K, V>.CommitManualRefresh(
-        K key, object keyReference, RefreshRegistration<V> registration, V? oldValue, V? newValue)
+    void IRefreshHost<K, V>.CommitManualRefresh(K key, object keyReference, RefreshRegistration<V> registration,
+        V? oldValue, V? newValue)
     {
         ConcurrentHashMap<object, object> refreshes = Volatile.Read(ref _refreshes)!;
         Node<K, V>? added = null;
@@ -3360,13 +3306,7 @@ internal sealed class BoundedLocalCache<K, V>
         failure?.Throw();
     }
 
-    private void RequireLoader()
-    {
-        if (_loader == null)
-        {
-            throw new InvalidOperationException("this cache was built without a loader");
-        }
-    }
+    private void RequireLoader() => Common.RequireLoader(_loader);
 }
 
 /// <summary>

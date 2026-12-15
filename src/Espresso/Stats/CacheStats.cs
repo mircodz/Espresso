@@ -20,14 +20,8 @@ public sealed class CacheStats
     public static CacheStats Empty { get; } = new(0, 0, 0, 0, 0, 0, 0);
 
     /// <summary>Creates a statistics snapshot from raw counts. All counts must be non-negative.</summary>
-    public CacheStats(
-        long hitCount,
-        long missCount,
-        long loadSuccessCount,
-        long loadFailureCount,
-        long totalLoadTime,
-        long evictionCount,
-        long evictionWeight)
+    public CacheStats(long hitCount, long missCount, long loadSuccessCount, long loadFailureCount,
+        long totalLoadTime, long evictionCount, long evictionWeight)
     {
         if (hitCount < 0 || missCount < 0 || loadSuccessCount < 0 || loadFailureCount < 0
             || totalLoadTime < 0 || evictionCount < 0 || evictionWeight < 0)

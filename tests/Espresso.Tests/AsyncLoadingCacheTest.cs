@@ -21,8 +21,7 @@ public sealed class AsyncLoadingCacheTest
             return Task.FromResult(_fn(key));
         }
 
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken ct)
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys, CancellationToken ct)
         {
             Interlocked.Increment(ref BulkCalls);
             var result = new Dictionary<int, string>();
@@ -134,8 +133,7 @@ public sealed class AsyncLoadingCacheTest
         private readonly Task<IReadOnlyDictionary<int, string>> _bulk;
         public GatedBulkLoader(Task<IReadOnlyDictionary<int, string>> bulk) => _bulk = bulk;
         public Task<string?> AsyncLoad(int key, CancellationToken ct) => Task.FromResult<string?>("x");
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken ct) => _bulk;
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys, CancellationToken ct) => _bulk;
     }
 
     [Fact]
@@ -159,8 +157,7 @@ public sealed class AsyncLoadingCacheTest
     private sealed class EmptyBulkLoader : IAsyncCacheLoader<int, string>
     {
         public Task<string?> AsyncLoad(int key, CancellationToken ct) => Task.FromResult<string?>(null);
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken ct)
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys, CancellationToken ct)
             => Task.FromResult<IReadOnlyDictionary<int, string>>(new Dictionary<int, string>());
     }
 
@@ -183,8 +180,7 @@ public sealed class AsyncLoadingCacheTest
     private sealed class ThrowingBulkLoader : IAsyncCacheLoader<int, string>
     {
         public Task<string?> AsyncLoad(int key, CancellationToken ct) => Task.FromResult<string?>("x");
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken ct)
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys, CancellationToken ct)
             => Task.FromException<IReadOnlyDictionary<int, string>>(new InvalidOperationException("bulk fail"));
     }
 
@@ -335,8 +331,7 @@ public sealed class AsyncLoadingCacheTest
         private readonly Task<string?> _gate;
         public GateLoader(Task<string?> gate) => _gate = gate;
         public Task<string?> AsyncLoad(int key, CancellationToken ct) => _gate;
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken ct)
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys, CancellationToken ct)
             => Task.FromResult<IReadOnlyDictionary<int, string>>(new Dictionary<int, string>());
     }
 
@@ -346,8 +341,7 @@ public sealed class AsyncLoadingCacheTest
         private readonly Func<int, Task<string?>> _fn;
         public RefreshLoader(Func<int, Task<string?>> fn) => _fn = fn;
         public Task<string?> AsyncLoad(int key, CancellationToken ct) => _fn(key);
-        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(
-            IReadOnlyCollection<int> keys, CancellationToken ct)
+        public Task<IReadOnlyDictionary<int, string>> AsyncLoadAll(IReadOnlyCollection<int> keys, CancellationToken ct)
             => Task.FromResult<IReadOnlyDictionary<int, string>>(new Dictionary<int, string>());
     }
 

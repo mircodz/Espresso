@@ -281,8 +281,8 @@ public sealed class AsyncCompletionAccountingTest
     /// the insertion's completion finalizes the weight inline (the lock is reentrant); then lets the
     /// write store its weight.
     /// </summary>
-    private static void RewriteWhileCompleting(
-        IAsyncCache<int, string> cache, Node<int, Task<string>> node, TaskCompletionSource<string> load, string value)
+    private static void RewriteWhileCompleting(IAsyncCache<int, string> cache, Node<int, Task<string>> node,
+        TaskCompletionSource<string> load, string value)
     {
         Thread writer;
         lock (node)

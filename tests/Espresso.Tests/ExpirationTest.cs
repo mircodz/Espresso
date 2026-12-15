@@ -311,9 +311,6 @@ public sealed class ExpirationTest : CacheTestBase
         }
     }
 
-    private static T Field<T>(object instance, string name)
-        => (T)instance.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(instance)!;
-
     private static void SetField(object instance, string name, object value)
         => instance.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(instance, value);
 

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -226,6 +228,238 @@ public sealed class UnboundedCacheTest : CacheTestBase
         public void OnRemoval(string? key, string? value, RemovalCause cause)
         {
             lock (Events) { Events.Add((key, value, cause)); }
+        }
+    }
+
+    // --- removal notifications ---
+
+    [Fact]
+    public async Task RemovalNotifications_UseConfiguredExecutor()
+    {
+        var executor = new QueuedExecutor();
+        var events = new List<(string?, string?, RemovalCause)>();
+        using var cache = Cache.NewBuilder<string, string>()
+            .Executor(executor)
+            .RemovalListener((key, value, cause) => events.Add((key, value, cause)))
+            .Build(_ => "refreshed");
+
+        cache.Put("key", "first");
+        cache.Put("key", "second");
+        Task<string?> refresh = cache.Refresh("key");
+        cache.Invalidate("key");
+        cache.Put("another", "last");
+        cache.InvalidateAll();
+
+        Assert.Empty(events);
+        Assert.False(refresh.IsCompleted);
+        Assert.Equal(4, executor.Calls);
+        executor.RunAll();
+        Assert.True(refresh.IsCompletedSuccessfully);
+        Assert.Equal("refreshed", await refresh);
+        Assert.Equal(new (string?, string?, RemovalCause)[]
+        {
+            ("key", "first", RemovalCause.Replaced),
+            ("key", "second", RemovalCause.Explicit),
+            ("another", "last", RemovalCause.Explicit),
+            ("key", "refreshed", RemovalCause.Explicit),
+        }, events);
+        Assert.Equal(0, cache.EstimatedSize());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ThrowingListener_IsIsolatedWithQueuedOrRejectingExecutor(bool reject)
+    {
+        var executor = new QueuedExecutor { Reject = reject };
+        int calls = 0;
+        using var cache = Cache.NewBuilder<string, string>()
+            .Executor(executor)
+            .RemovalListener((_, _, _) =>
+            {
+                calls++;
+                throw new InvalidOperationException("listener failed");
+            })
+            .Build();
+
+        cache.Put("key", "first");
+        Assert.Null(Record.Exception(() => cache.Put("key", "second")));
+        Assert.Null(Record.Exception(() => cache.Invalidate("key")));
+        Assert.Equal(2, executor.Calls);
+        Assert.Equal(reject ? 2 : 0, calls);
+        Assert.Null(Record.Exception(executor.RunAll));
+        Assert.Equal(2, calls);
+        Assert.Equal(0, cache.EstimatedSize());
+    }
+
+    [Fact]
+    public void ThrowingListener_IsIsolatedWithDirectExecutor()
+    {
+        int calls = 0;
+        using var cache = Cache.NewBuilder<string, string>()
+            .Executor(DirectExecutor.Instance)
+            .RemovalListener((_, _, _) =>
+            {
+                calls++;
+                throw new InvalidOperationException("listener failed");
+            })
+            .Build();
+
+        cache.Put("key", "first");
+        Assert.Null(Record.Exception(() => cache.Put("key", "second")));
+        Assert.Null(Record.Exception(() => cache.Invalidate("key")));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task RemovalNotification_DefaultExecutorRunsOnThreadPool()
+    {
+        var notificationThread = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cache = Cache.NewBuilder<string, string>()
+            .RemovalListener((_, _, _) => notificationThread.SetResult(Environment.CurrentManagedThreadId))
+            .Build();
+        int callerThread = 0;
+        var caller = new Thread(() =>
+        {
+            callerThread = Environment.CurrentManagedThreadId;
+            cache.Put("key", "value");
+            cache.Invalidate("key");
+        }) { IsBackground = true };
+
+        caller.Start();
+        int observedThread = await notificationThread.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(caller.Join(TimeSpan.FromSeconds(10)));
+        Assert.NotEqual(callerThread, observedThread);
+    }
+
+    [Fact]
+    public void QueuedNotification_DoesNotRetainCache()
+    {
+        var executor = new QueuedExecutor();
+        var events = new List<(string?, string?, RemovalCause)>();
+        WeakReference cache = QueueNotification(executor, events);
+        Assert.Single(executor.Tasks);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.False(cache.IsAlive);
+        executor.RunAll();
+        Assert.Equal(("key", "value", RemovalCause.Explicit), Assert.Single(events));
+        GC.KeepAlive(executor);
+    }
+
+    [Fact]
+    public void WithoutListener_DoesNotDispatchNotifications()
+    {
+        var executor = new QueuedExecutor();
+        using var cache = Cache.NewBuilder<string, string>().Executor(executor).Build();
+        cache.Put("key", "first");
+        cache.Put("key", "second");
+        cache.Invalidate("key");
+        Assert.Equal(0, executor.Calls);
+    }
+
+    [Fact]
+    public void InvalidateAll_WithKeys_RemovesOnlyThose()
+    {
+        var removed = new List<string>();
+        var cache = Cache.NewBuilder<string, string>()
+            .RemovalListener((k, _, c) => { if (c == RemovalCause.Explicit && k != null) removed.Add(k); })
+            .Executor(DirectExecutor.Instance)
+            .Build();
+        cache.Put("a", "1");
+        cache.Put("b", "2");
+        cache.Put("c", "3");
+
+        cache.InvalidateAll(new[] { "a", "c", "missing" });
+
+        Assert.Null(cache.GetIfPresent("a"));
+        Assert.Equal("2", cache.GetIfPresent("b"));
+        Assert.Null(cache.GetIfPresent("c"));
+        Assert.Equal(new[] { "a", "c" }, removed.OrderBy(x => x));
+    }
+
+    [Fact]
+    public void CleanUp_IsNoOpAndKeepsEntries()
+    {
+        var cache = Cache.NewBuilder<int, string>().Build();
+        cache.Put(1, "a");
+
+        cache.CleanUp();
+
+        Assert.Equal("a", cache.GetIfPresent(1));
+        Assert.Equal(1, cache.EstimatedSize());
+    }
+
+    [Fact]
+    public void GetAllPresent_ReturnsSnapshotOfKnownKeys()
+    {
+        var cache = Cache.NewBuilder<int, string>().Build();
+        cache.Put(1, "a");
+        cache.Put(2, "b");
+        cache.Put(3, "c");
+
+        IReadOnlyDictionary<int, string> present = cache.GetAllPresent(new[] { 1, 3, 99 });
+
+        Assert.Equal(2, present.Count);
+        Assert.Equal("a", present[1]);
+        Assert.Equal("c", present[3]);
+        Assert.False(present.ContainsKey(99));
+    }
+
+    [Fact]
+    public void Loading_Refresh_ReloadsValue()
+    {
+        int loads = 0;
+        var cache = Cache.NewBuilder<int, string>()
+            .Executor(DirectExecutor.Instance)
+            .Build(k => { loads++; return "load" + loads + "-" + k; });
+
+        Assert.Equal("load1-1", cache.Get(1));
+
+        cache.Refresh(1);
+
+        Assert.Equal("load2-1", cache.GetIfPresent(1));
+        Assert.Equal(2, loads);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference QueueNotification(QueuedExecutor executor,
+        List<(string?, string?, RemovalCause)> events)
+    {
+        var cache = Cache.NewBuilder<string, string>()
+            .Executor(executor)
+            .RemovalListener((key, value, cause) => events.Add((key, value, cause)))
+            .Build();
+        cache.Put("key", "value");
+        cache.Invalidate("key");
+        return new WeakReference(cache);
+    }
+
+    private sealed class QueuedExecutor : IExecutor
+    {
+        internal readonly Queue<Action> Tasks = new();
+        internal bool Reject;
+        internal int Calls;
+
+        public void Execute(Action command)
+        {
+            Calls++;
+            if (Reject)
+            {
+                throw new InvalidOperationException("executor rejected notification");
+            }
+            Tasks.Enqueue(command);
+        }
+
+        internal void RunAll()
+        {
+            while (Tasks.TryDequeue(out Action? command))
+            {
+                command();
+            }
         }
     }
 }

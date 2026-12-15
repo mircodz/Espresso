@@ -49,28 +49,24 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Task<V> LoadOnExecutor(K key, Func<K, V?> mappingFunction)
-        => Load(new PendingLoad(this, key, mappingFunction, asyncFunction: null), recordStats: true);
+        => Load(new PendingLoad(this, key, mappingFunction, asyncFunction: null));
 
     public Task<V?> Get(K key, Func<K, CancellationToken, Task<V?>> mappingFunction)
     {
         ArgumentNullException.ThrowIfNull(mappingFunction);
-        return GetInternal(key, mappingFunction, recordStats: true);
+        return GetInternal(key, mappingFunction);
     }
 
-    private protected Task<V?> GetInternal(
-        K key, Func<K, CancellationToken, Task<V?>> mappingFunction, bool recordStats)
+    private protected Task<V?> GetInternal(K key, Func<K, CancellationToken, Task<V?>> mappingFunction)
     {
         Task<V>? present = Cache.GetIfPresent(key, recordStats: false);
         if (present != null)
         {
-            if (recordStats)
-            {
-                Cache.StatsCounter.RecordHits(1);
-            }
+            Cache.StatsCounter.RecordHits(1);
             return present!;
         }
 
-        return Load(key, mappingFunction, recordStats)!;
+        return Load(key, mappingFunction)!;
     }
 
     /// <summary>
@@ -81,31 +77,28 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     /// for the key still coalesce onto the one placeholder and the function runs at most once.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private Task<V> Load(K key, Func<K, CancellationToken, Task<V?>> mappingFunction, bool recordStats)
-        => Load(new PendingLoad(this, key, function: null, mappingFunction), recordStats);
+    private Task<V> Load(K key, Func<K, CancellationToken, Task<V?>> mappingFunction)
+        => Load(new PendingLoad(this, key, function: null, mappingFunction));
 
-    private Task<V> Load(PendingLoad load, bool recordStats)
+    private Task<V> Load(PendingLoad load)
     {
         load.StartTime = Cache.StatsTicker.Read();
         Task<V> future;
         try
         {
-            // The mapping function starts as soon as the placeholder is published (outside the bin lock),
-            // ahead of the insertion's policy work, so its own work is never queued behind maintenance.
-            future = Cache.ComputeIfAbsent(load.Key, load, recordStats)!;
+            future = Cache.ComputeIfAbsent(load.Key, load, recordStats: true)!;
         }
         catch when (load.Started)
         {
-            // The insertion failed after the load started: settle the placeholder, then propagate.
-            Settle(load, recordStats);
+            Settle(load);
             throw;
         }
         if (!load.Started)
         {
-            return future; // another caller's load (or a concurrent write) won
+            return future;
         }
 
-        Settle(load, recordStats);
+        Settle(load);
         load.StartFailure?.Throw();
         return load.Task;
     }
@@ -116,17 +109,14 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     /// otherwise the load's outcome completes it and finalizes the entry, here if it has already
     /// completed.
     /// </summary>
-    private void Settle(PendingLoad load, bool recordStats)
+    private void Settle(PendingLoad load)
     {
         Task<V> pending = load.Task;
         if (load.StartFailure != null)
         {
             try
             {
-                if (recordStats)
-                {
-                    Cache.StatsCounter.RecordLoadFailure(Cache.StatsTicker.Read() - load.StartTime);
-                }
+                Cache.StatsCounter.RecordLoadFailure(Cache.StatsTicker.Read() - load.StartTime);
                 Cache.Remove(load.Key, pending);
             }
             finally
@@ -165,8 +155,8 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
         private bool _finalized;
         private bool _finalizationFailed;
 
-        public PendingLoad(
-            LocalAsyncCache<K, V> owner, K key, Func<K, V?>? function, Func<K, CancellationToken, Task<V?>>? asyncFunction)
+        public PendingLoad(LocalAsyncCache<K, V> owner, K key, Func<K, V?>? function,
+            Func<K, CancellationToken, Task<V?>>? asyncFunction)
             : base(TaskCreationOptions.RunContinuationsAsynchronously)
         {
             _owner = owner;
@@ -436,8 +426,7 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
         }
     }
 
-    public Task<IReadOnlyDictionary<K, V>> GetAll(
-        IEnumerable<K> keys,
+    public Task<IReadOnlyDictionary<K, V>> GetAll(IEnumerable<K> keys,
         Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> mappingFunction)
     {
         ArgumentNullException.ThrowIfNull(keys);
@@ -445,8 +434,7 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
         return GetAllInternal(keys, mappingFunction);
     }
 
-    private protected Task<IReadOnlyDictionary<K, V>> GetAllInternal(
-        IEnumerable<K> keys,
+    private protected Task<IReadOnlyDictionary<K, V>> GetAllInternal(IEnumerable<K> keys,
         Func<IReadOnlyCollection<K>, CancellationToken, Task<IReadOnlyDictionary<K, V>>> mappingFunction)
     {
         // Validate and de-duplicate the requested keys before touching the store, so an invalid key or
@@ -534,9 +522,27 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
 
             // The bulk load failed: fail every proxy and propagate the error to the caller (a bulk
             // failure is not a partial success).
-            Exception failure = t.Exception?.InnerExceptions is { Count: > 0 } inner
-                ? inner[0]
-                : new InvalidOperationException("bulk load returned null");
+            Exception failure;
+            if (t.IsFaulted && t.Exception?.InnerExceptions is { Count: > 0 } inner)
+            {
+                failure = inner[0];
+            }
+            else if (t.IsCanceled)
+            {
+                try
+                {
+                    t.GetAwaiter().GetResult();
+                    failure = new TaskCanceledException(t);
+                }
+                catch (OperationCanceledException oce)
+                {
+                    failure = oce;
+                }
+            }
+            else
+            {
+                failure = new InvalidOperationException("bulk load returned null");
+            }
             CompleteProxiesOnFailure(proxies, startTime, failure);
             return Task.FromException<IReadOnlyDictionary<K, V>>(failure);
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default)
@@ -544,8 +550,8 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     }
 
     /// <summary>Fills the proxies from a successful bulk result: absent keys removed, present replaced.</summary>
-    private void CompleteProxiesOnSuccess(
-        Dictionary<K, TaskCompletionSource<V>> proxies, IReadOnlyDictionary<K, V> result, long startTime)
+    private void CompleteProxiesOnSuccess(Dictionary<K, TaskCompletionSource<V>> proxies,
+        IReadOnlyDictionary<K, V> result, long startTime)
     {
         long loadTime = Cache.StatsTicker.Read() - startTime;
         // An empty result means no requested key was loaded: booked as a load failure.
@@ -590,8 +596,8 @@ internal class LocalAsyncCache<K, V> : IAsyncCache<K, V>
     }
 
     /// <summary>Fails and removes every requested proxy when the bulk load fails.</summary>
-    private void CompleteProxiesOnFailure(
-        Dictionary<K, TaskCompletionSource<V>> proxies, long startTime, Exception failure)
+    private void CompleteProxiesOnFailure(Dictionary<K, TaskCompletionSource<V>> proxies, long startTime,
+        Exception failure)
     {
         long loadTime = Cache.StatsTicker.Read() - startTime;
         Cache.StatsCounter.RecordLoadFailure(loadTime);

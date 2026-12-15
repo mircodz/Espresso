@@ -16,20 +16,4 @@ internal sealed class AccessOrderDeque<E> : AbstractLinkedDeque<E> where E : cla
     public override void SetPrevious(E e, E? prev) => e.SetPreviousInAccessOrder(prev);
     public override E? GetNext(E e) => e.GetNextInAccessOrder();
     public override void SetNext(E e, E? next) => e.SetNextInAccessOrder(next);
-
-    /// <summary>An element is present iff it is linked or is the head.</summary>
-    public override bool Contains(E e)
-        => e.GetPreviousInAccessOrder() != null
-           || e.GetNextInAccessOrder() != null
-           || ReferenceEquals(e, First);
-
-    public override bool Remove(E e)
-    {
-        if (Contains(e))
-        {
-            Unlink(e);
-            return true;
-        }
-        return false;
-    }
 }
